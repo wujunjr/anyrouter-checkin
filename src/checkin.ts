@@ -1,0 +1,680 @@
+import type { Account, CheckinResult, Env } from "./types";
+import { extractArg1, isWafChallenge, solveAcwScV2 } from "./waf";
+
+const DEFAULT_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+  "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+const REQUEST_TIMEOUT_MS = 15_000;
+const MAX_ATTEMPTS = 5;
+const RETRY_BACKOFF_MS = [1_000, 2_500, 5_000, 8_000]; // delays before attempts 2..5
+const MAX_EXCERPT_LEN = 400;
+
+export const COOKIE_LIFETIME_DAYS = 30;
+export const COOKIE_WARN_DAYS = 3;
+
+function renewedCookieKey(name: string): string {
+  return `cookie:${name}`;
+}
+
+// ---------------------------------------------------------------------------
+// Public entry — one account, with retry.
+// ---------------------------------------------------------------------------
+
+/**
+ * Full check-in flow for one account:
+ *
+ *   1. Load any KV-renewed cookie (rolling expiry) and use that, falling
+ *      back to the bootstrap cookie from ACCOUNTS.
+ *   2. Warm up the WAF: GET ANYROUTER_URL. If it returns the Aliyun JS
+ *      challenge, solve it, merge `acw_sc__v2` + `acw_tc` + `cdn_sec_tc`
+ *      into the cookie header.
+ *   3. POST /api/user/sign_in with the `new-api-user` header — this is
+ *      the actual check-in.
+ *   4. GET /api/user/self to verify success and extract the balance.
+ *
+ * Retries on network errors, 5xx, 429. On 4xx other than 429 we stop.
+ */
+export async function checkinOne(account: Account, env: Env): Promise<CheckinResult> {
+  const startedAt = Date.now();
+
+  const renewed = await env.CHECKIN_KV.get(renewedCookieKey(account.name));
+  let cookieHeader = renewed ?? account.cookie;
+  let cookieRenewed = false;
+
+  let lastErr = "";
+  let lastHttpStatus = 0;
+  let lastBodyBytes = 0;
+  let lastExcerpt: string | undefined;
+
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    if (attempt > 1) {
+      const delay = RETRY_BACKOFF_MS[attempt - 2] ?? 5_000;
+      await sleep(delay);
+    }
+
+    try {
+      // -- Step 1: WAF warm-up --
+      const warm = await wafWarmup(account, cookieHeader, env);
+      cookieHeader = warm.cookieHeader;
+      if (warm.fatal) {
+        lastErr = warm.fatal;
+        lastHttpStatus = warm.httpStatus;
+        lastBodyBytes = warm.bodyBytes;
+        lastExcerpt = warm.excerpt;
+        continue;
+      }
+
+      // -- Step 2: POST sign-in --
+      const signInUrl =
+        env.SIGN_IN_API_URL ?? new URL("/api/user/sign_in", env.ANYROUTER_URL).toString();
+      const signOut = await apiCallWithWaf(
+        signInUrl,
+        "POST",
+        account,
+        cookieHeader,
+        env,
+      );
+      cookieHeader = signOut.cookieHeader;
+      if (signOut.cookieRenewed) cookieRenewed = true;
+      const signRes = signOut.response;
+      console.log(
+        `[${account.name}] sign_in HTTP ${signRes.status} body=${truncate(signRes.body, 300)}`,
+      );
+
+      lastHttpStatus = signRes.status;
+      lastBodyBytes = signRes.bodyBytes;
+
+      if (signRes.status >= 500 || signRes.status === 429) {
+        lastErr = `sign_in HTTP ${signRes.status}`;
+        lastExcerpt = truncate(signRes.body, MAX_EXCERPT_LEN);
+        continue; // retryable
+      }
+      if (signRes.status >= 400) {
+        // 401 / 403 / 404 — almost certainly cookie expired or new-api-user wrong
+        return finalize(
+          {
+            account: account.name,
+            ok: false,
+            status: `sign_in HTTP ${signRes.status}`,
+            httpStatus: signRes.status,
+            bodyBytes: signRes.bodyBytes,
+            durationMs: Date.now() - startedAt,
+            attempts: attempt,
+            excerpt: truncate(signRes.body, MAX_EXCERPT_LEN),
+            cookieRenewed,
+          },
+          cookieHeader,
+          env,
+          account,
+        );
+      }
+      // If the body is STILL a WAF challenge despite our retries inside
+      // apiCallWithWaf, treat the outer attempt as failed and retry.
+      if (isWafChallenge(signRes.body)) {
+        lastErr = "sign_in returned WAF challenge after solving";
+        lastExcerpt = truncate(signRes.body, MAX_EXCERPT_LEN);
+        continue; // retryable at outer loop
+      }
+
+      // -- Step 3: parse sign-in response --
+      // anyrouter returns JSON like {"success": true, "message": "..."} or
+      // {"success": false, "message": "今日已签到"}. Both are non-error from
+      // our perspective: success=true means we just got the +$25, success=false
+      // with "already signed in" means it was already done today.
+      const signParsed = safeJson(signRes.body);
+      const signMessage = pickString(signParsed, ["message", "msg", "data"]) ?? "";
+      const signSuccess = pickBool(signParsed, ["success"]) ?? null;
+      const alreadyToday =
+        /已签到|已经签到|already.+sign/i.test(signMessage) ||
+        (signSuccess === false && /已/.test(signMessage));
+
+      // -- Step 4: GET /api/user/self --
+      const selfUrl =
+        env.USER_SELF_API_URL ?? new URL("/api/user/self", env.ANYROUTER_URL).toString();
+      const selfOut = await apiCallWithWaf(selfUrl, "GET", account, cookieHeader, env);
+      cookieHeader = selfOut.cookieHeader;
+      if (selfOut.cookieRenewed) cookieRenewed = true;
+      const selfRes = selfOut.response;
+      console.log(
+        `[${account.name}] user/self HTTP ${selfRes.status} body=${truncate(selfRes.body, 500)}`,
+      );
+      // cookie merge already handled inside apiCallWithWaf
+
+      lastHttpStatus = selfRes.status;
+      lastBodyBytes = selfRes.bodyBytes;
+
+      if (selfRes.status >= 500 || selfRes.status === 429) {
+        lastErr = `user/self HTTP ${selfRes.status}`;
+        lastExcerpt = truncate(selfRes.body, MAX_EXCERPT_LEN);
+        continue; // retryable
+      }
+      if (isWafChallenge(selfRes.body)) {
+        lastErr = "user/self returned WAF challenge after solving";
+        lastExcerpt = truncate(selfRes.body, MAX_EXCERPT_LEN);
+        continue;
+      }
+      if (selfRes.status >= 400) {
+        return finalize(
+          {
+            account: account.name,
+            ok: false,
+            status: `user/self HTTP ${selfRes.status} — cookie or new-api-user likely invalid`,
+            httpStatus: selfRes.status,
+            bodyBytes: selfRes.bodyBytes,
+            durationMs: Date.now() - startedAt,
+            attempts: attempt,
+            excerpt: truncate(selfRes.body, MAX_EXCERPT_LEN),
+            cookieRenewed,
+          },
+          cookieHeader,
+          env,
+          account,
+        );
+      }
+
+      const selfParsed = safeJson(selfRes.body);
+      const selfData = (selfParsed as { data?: unknown } | undefined)?.data ?? selfParsed;
+      const quota = pickNumber(selfData as Record<string, unknown> | undefined, [
+        "quota",
+        "balance",
+        "remain_quota",
+      ]);
+      const balance = quota !== undefined ? formatQuota(quota) : undefined;
+
+      // Success — sign-in API responded 200, /api/user/self responded 200.
+      const statusMsg = alreadyToday
+        ? `Already signed in today — ${signMessage || "OK"}`
+        : signSuccess === true
+          ? `Signed in successfully — ${signMessage || "OK"}`
+          : signMessage
+            ? `Signed in (server message: ${signMessage})`
+            : "Signed in";
+
+      return finalize(
+        {
+          account: account.name,
+          ok: true,
+          status: statusMsg,
+          httpStatus: signRes.status,
+          bodyBytes: signRes.bodyBytes + selfRes.bodyBytes,
+          durationMs: Date.now() - startedAt,
+          attempts: attempt,
+          cookieRenewed,
+          balance,
+          reward: alreadyToday ? undefined : signMessage || undefined,
+        },
+        cookieHeader,
+        env,
+        account,
+      );
+    } catch (err) {
+      lastErr = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  return finalize(
+    {
+      account: account.name,
+      ok: false,
+      status: lastErr || "Unknown failure",
+      httpStatus: lastHttpStatus,
+      bodyBytes: lastBodyBytes,
+      durationMs: Date.now() - startedAt,
+      attempts: MAX_ATTEMPTS,
+      excerpt: lastExcerpt,
+      cookieRenewed,
+    },
+    cookieHeader,
+    env,
+    account,
+  );
+}
+
+/**
+ * Apply common post-processing: persist refreshed cookie to KV, attach
+ * cookie-age fields.
+ */
+async function finalize(
+  result: CheckinResult,
+  finalCookie: string,
+  env: Env,
+  account: Account,
+): Promise<CheckinResult> {
+  if (result.cookieRenewed) {
+    await env.CHECKIN_KV.put(renewedCookieKey(account.name), finalCookie, {
+      // We only save the long-lived cookies — but we send `finalCookie` as-is
+      // since downstream code merges the WAF cookies on every run anyway.
+      // KV TTL is generous (60 days) to outlast the 30-day session.
+      expirationTtl: 60 * 60 * 24 * 60,
+    });
+  }
+  const { daysLeft, expiringSoon } = analyzeCookieAge(finalCookie);
+  result.cookieDaysLeft = daysLeft;
+  result.cookieExpiringSoon = expiringSoon;
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// Step 1: WAF warm-up.
+// ---------------------------------------------------------------------------
+
+interface WafWarmupOutcome {
+  cookieHeader: string;
+  fatal?: string;
+  httpStatus: number;
+  bodyBytes: number;
+  excerpt?: string;
+}
+
+async function wafWarmup(
+  account: Account,
+  startingCookie: string,
+  env: Env,
+): Promise<WafWarmupOutcome> {
+  const first = await fetchPage(env.ANYROUTER_URL, account, startingCookie);
+  let cookieHeader = startingCookie;
+
+  if (isWafChallenge(first.body)) {
+    const arg1 = extractArg1(first.body);
+    if (!arg1) {
+      return {
+        cookieHeader,
+        fatal: "WAF challenge detected but arg1 not extractable",
+        httpStatus: first.status,
+        bodyBytes: first.bodyBytes,
+        excerpt: truncate(first.body, MAX_EXCERPT_LEN),
+      };
+    }
+    let acwValue: string;
+    try {
+      acwValue = solveAcwScV2(arg1, parseUnsbox(env.ACW_UNSBOX), env.ACW_XOR_HEX || undefined);
+    } catch (err) {
+      return {
+        cookieHeader,
+        fatal: `WAF solver failed: ${err instanceof Error ? err.message : String(err)}`,
+        httpStatus: first.status,
+        bodyBytes: first.bodyBytes,
+        excerpt: truncate(first.body, MAX_EXCERPT_LEN),
+      };
+    }
+
+    // Merge any cookies the WAF set on the challenge response (acw_tc,
+    // cdn_sec_tc, …) plus our computed acw_sc__v2 into the header.
+    const wafCookies = setCookiesAsMap(first.headers);
+    for (const [n, v] of Object.entries(wafCookies)) {
+      cookieHeader = mergeCookie(cookieHeader, n, v);
+    }
+    cookieHeader = mergeCookie(cookieHeader, "acw_sc__v2", acwValue);
+
+    console.log(
+      `[${account.name}] WAF challenge solved: arg1=${arg1} acw=${acwValue} ` +
+        `extras=[${Object.keys(wafCookies).join(",")}]`,
+    );
+
+    // Verify by re-fetching the homepage; we don't NEED the result but
+    // confirming WAF passes prevents wasting a sign_in attempt that would
+    // also bounce.
+    const second = await fetchPage(env.ANYROUTER_URL, account, cookieHeader, {
+      referer: env.ANYROUTER_URL,
+    });
+    const renewed = mergeSetCookieIntoHeader(cookieHeader, second.headers);
+    if (renewed) cookieHeader = renewed;
+    if (isWafChallenge(second.body)) {
+      return {
+        cookieHeader,
+        fatal: "WAF challenge persisted after solving — magic tables may have changed",
+        httpStatus: second.status,
+        bodyBytes: second.bodyBytes,
+        excerpt: truncate(second.body, MAX_EXCERPT_LEN),
+      };
+    }
+    return { cookieHeader, httpStatus: second.status, bodyBytes: second.bodyBytes };
+  }
+
+  // First response wasn't a challenge — no warm-up needed.
+  return { cookieHeader, httpStatus: first.status, bodyBytes: first.bodyBytes };
+}
+
+// ---------------------------------------------------------------------------
+// HTTP helpers — separate page fetch (HTML, no special headers) and API call
+// (JSON, sets `new-api-user` and proper Referer/Origin).
+// ---------------------------------------------------------------------------
+
+interface ResponseFetch {
+  status: number;
+  body: string;
+  bodyBytes: number;
+  headers: Headers;
+}
+
+async function fetchPage(
+  url: string,
+  account: Account,
+  cookieHeader: string,
+  extra?: { referer?: string },
+): Promise<ResponseFetch> {
+  return rawFetch(url, "GET", {
+    Cookie: cookieHeader,
+    "User-Agent": account.userAgent ?? DEFAULT_UA,
+    Accept:
+      "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    "Cache-Control": "no-cache",
+    Pragma: "no-cache",
+    ...(extra?.referer ? { Referer: extra.referer } : {}),
+  });
+}
+
+async function apiCall(
+  url: string,
+  method: "GET" | "POST",
+  account: Account,
+  cookieHeader: string,
+  env: Env,
+): Promise<ResponseFetch> {
+  const origin = new URL(env.ANYROUTER_URL).origin;
+  const headers: Record<string, string> = {
+    Cookie: cookieHeader,
+    "User-Agent": account.userAgent ?? DEFAULT_UA,
+    Accept: "application/json, text/plain, */*",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    "Cache-Control": "no-store",
+    "new-api-user": account.userId,
+    Referer: `${origin}/console`,
+    Origin: origin,
+  };
+  if (method === "POST") {
+    headers["Content-Length"] = "0";
+  }
+  return rawFetch(url, method, headers);
+}
+
+/**
+ * apiCall, but if the response body is a WAF challenge, solve it, merge the
+ * resulting acw_sc__v2 (and any new WAF cookies), then retry. Returns the
+ * final response plus the (possibly mutated) cookie header.
+ *
+ * Returns either:
+ *   - the first response if it wasn't a WAF challenge
+ *   - the retried response if the first was a challenge and we re-solved
+ *
+ * If the retry ALSO returns a challenge, returns that — the caller decides
+ * what to do (typically: bail out of the current attempt and let the outer
+ * retry loop handle it).
+ */
+async function apiCallWithWaf(
+  url: string,
+  method: "GET" | "POST",
+  account: Account,
+  cookieHeader: string,
+  env: Env,
+): Promise<{ response: ResponseFetch; cookieHeader: string; cookieRenewed: boolean }> {
+  let cookieRenewed = false;
+  let cookie = cookieHeader;
+
+  const first = await apiCall(url, method, account, cookie, env);
+  const renewed1 = mergeSetCookieIntoHeader(cookie, first.headers);
+  if (renewed1) {
+    cookie = renewed1;
+    cookieRenewed = true;
+  }
+
+  if (!isWafChallenge(first.body)) {
+    return { response: first, cookieHeader: cookie, cookieRenewed };
+  }
+
+  // Re-solve and merge fresh WAF cookies, then retry the API call once.
+  const arg1 = extractArg1(first.body);
+  if (!arg1) {
+    return { response: first, cookieHeader: cookie, cookieRenewed };
+  }
+  let acwValue: string;
+  try {
+    acwValue = solveAcwScV2(arg1, parseUnsbox(env.ACW_UNSBOX), env.ACW_XOR_HEX || undefined);
+  } catch {
+    return { response: first, cookieHeader: cookie, cookieRenewed };
+  }
+
+  // Carry over any WAF-set cookies from this response (acw_tc, cdn_sec_tc).
+  const wafCookies = setCookiesAsMap(first.headers);
+  for (const [n, v] of Object.entries(wafCookies)) {
+    cookie = mergeCookie(cookie, n, v);
+  }
+  cookie = mergeCookie(cookie, "acw_sc__v2", acwValue);
+
+  console.log(
+    `[${account.name}] inner WAF re-solve on ${url}: arg1=${arg1} acw=${acwValue} ` +
+      `extras=[${Object.keys(wafCookies).join(",")}]`,
+  );
+
+  const second = await apiCall(url, method, account, cookie, env);
+  const renewed2 = mergeSetCookieIntoHeader(cookie, second.headers);
+  if (renewed2) {
+    cookie = renewed2;
+    cookieRenewed = true;
+  }
+  return { response: second, cookieHeader: cookie, cookieRenewed };
+}
+
+async function rawFetch(
+  url: string,
+  method: "GET" | "POST",
+  headers: Record<string, string>,
+): Promise<ResponseFetch> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  let resp: Response;
+  try {
+    resp = await fetch(url, {
+      method,
+      headers,
+      redirect: "follow",
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timeoutId);
+  }
+  const body = await resp.text();
+  const bodyBytes = new TextEncoder().encode(body).byteLength;
+  return { status: resp.status, body, bodyBytes, headers: resp.headers };
+}
+
+// ---------------------------------------------------------------------------
+// Set-Cookie parsing and merge
+// ---------------------------------------------------------------------------
+
+function mergeSetCookieIntoHeader(
+  currentCookieHeader: string,
+  headers: Headers,
+): string | undefined {
+  const setCookieList = readSetCookies(headers);
+  if (setCookieList.length === 0) return undefined;
+
+  const current = parseCookieHeader(currentCookieHeader);
+  let changed = false;
+
+  for (const sc of setCookieList) {
+    const eq = sc.indexOf("=");
+    if (eq <= 0) continue;
+    const name = sc.slice(0, eq).trim();
+    const rest = sc.slice(eq + 1);
+    const semi = rest.indexOf(";");
+    const value = (semi < 0 ? rest : rest.slice(0, semi)).trim();
+
+    // Only merge cookies that are part of the Cookie header we sent.
+    if (!(name in current)) continue;
+
+    if (current[name] !== value) {
+      current[name] = value;
+      changed = true;
+    }
+  }
+
+  if (!changed) return undefined;
+  return Object.entries(current)
+    .map(([k, v]) => `${k}=${v}`)
+    .join("; ");
+}
+
+function setCookiesAsMap(headers: Headers): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const sc of readSetCookies(headers)) {
+    const eq = sc.indexOf("=");
+    if (eq <= 0) continue;
+    const name = sc.slice(0, eq).trim();
+    const rest = sc.slice(eq + 1);
+    const semi = rest.indexOf(";");
+    out[name] = (semi < 0 ? rest : rest.slice(0, semi)).trim();
+  }
+  return out;
+}
+
+function readSetCookies(headers: Headers): string[] {
+  const h = headers as Headers & { getSetCookie?: () => string[] };
+  if (typeof h.getSetCookie === "function") return h.getSetCookie();
+  const raw = headers.get("set-cookie");
+  if (!raw) return [];
+  return raw.split(/,(?=\s*[A-Za-z0-9_\-]+=)/);
+}
+
+function parseCookieHeader(header: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const part of header.split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    out[trimmed.slice(0, eq)] = trimmed.slice(eq + 1);
+  }
+  return out;
+}
+
+function mergeCookie(header: string, name: string, value: string): string {
+  const parts = header
+    .split(";")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  let found = false;
+  const out: string[] = [];
+  for (const p of parts) {
+    const eq = p.indexOf("=");
+    if (eq <= 0) {
+      out.push(p);
+      continue;
+    }
+    if (p.slice(0, eq) === name) {
+      out.push(`${name}=${value}`);
+      found = true;
+    } else {
+      out.push(p);
+    }
+  }
+  if (!found) out.push(`${name}=${value}`);
+  return out.join("; ");
+}
+
+// ---------------------------------------------------------------------------
+// Cookie age analysis
+// ---------------------------------------------------------------------------
+
+export function analyzeCookieAge(cookieHeader: string): {
+  daysLeft: number | undefined;
+  expiringSoon: boolean;
+} {
+  const cookies = parseCookieHeader(cookieHeader);
+  const session = cookies["session"];
+  if (!session) return { daysLeft: undefined, expiringSoon: false };
+
+  let issuedAtUnix: number | undefined;
+  try {
+    const decoded = atob(session);
+    const pipe = decoded.indexOf("|");
+    if (pipe > 0) {
+      const ts = parseInt(decoded.slice(0, pipe), 10);
+      if (!Number.isNaN(ts) && ts > 1_000_000_000 && ts < 10_000_000_000) {
+        issuedAtUnix = ts;
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  if (issuedAtUnix === undefined) return { daysLeft: undefined, expiringSoon: false };
+
+  const expiryMs = (issuedAtUnix + COOKIE_LIFETIME_DAYS * 86_400) * 1000;
+  const msLeft = expiryMs - Date.now();
+  const daysLeft = Math.max(0, Math.round(msLeft / 86_400_000));
+  return { daysLeft, expiringSoon: daysLeft <= COOKIE_WARN_DAYS };
+}
+
+// ---------------------------------------------------------------------------
+// JSON / config helpers
+// ---------------------------------------------------------------------------
+
+function safeJson(s: string): unknown {
+  try {
+    return JSON.parse(s);
+  } catch {
+    return undefined;
+  }
+}
+
+function pickString(o: unknown, keys: string[]): string | undefined {
+  if (!o || typeof o !== "object") return undefined;
+  const obj = o as Record<string, unknown>;
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === "string") return v;
+  }
+  return undefined;
+}
+
+function pickBool(o: unknown, keys: string[]): boolean | undefined {
+  if (!o || typeof o !== "object") return undefined;
+  const obj = o as Record<string, unknown>;
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === "boolean") return v;
+  }
+  return undefined;
+}
+
+function pickNumber(o: unknown, keys: string[]): number | undefined {
+  if (!o || typeof o !== "object") return undefined;
+  const obj = o as Record<string, unknown>;
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === "number" && Number.isFinite(v)) return v;
+  }
+  return undefined;
+}
+
+/**
+ * anyrouter stores quota in 1/500000 of a USD (i.e. quota=12500000 == $25).
+ * We can't be 100% sure of the divisor without empirical observation, so
+ * we present both raw and a best-guess dollar conversion.
+ */
+function formatQuota(quota: number): string {
+  // Common new-api convention: 1 unit = 1/500000 USD.
+  const usd = quota / 500_000;
+  return `$${usd.toFixed(2)} (raw ${quota})`;
+}
+
+function parseUnsbox(raw: string | undefined): number[] | undefined {
+  if (!raw) return undefined;
+  const parts = raw.split(",").map((s) => parseInt(s.trim(), 10));
+  if (parts.length !== 40 || parts.some((n) => Number.isNaN(n))) {
+    console.warn(`ACW_UNSBOX must be 40 comma-separated ints; falling back to default`);
+    return undefined;
+  }
+  return parts;
+}
+
+function truncate(s: string, n: number): string {
+  if (s.length <= n) return s;
+  return s.slice(0, n) + `…[+${s.length - n} chars]`;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}

@@ -1,0 +1,58 @@
+name = "anyrouter-checkin"
+main = "src/index.ts"
+compatibility_date = "2025-05-01"
+# Use Node-compat-free runtime; we only need fetch + crypto (built-in)
+
+# ---------------------------------------------------------------------------
+# Cron Triggers
+# ---------------------------------------------------------------------------
+# Cloudflare Cron runs in UTC. We want 08:10 China time (UTC+8) => 00:10 UTC.
+#
+# We also fire a few retry attempts later in the morning in case the first
+# attempt fails (e.g. anyrouter.top temporarily 5xx). Each invocation checks
+# whether each account already succeeded today (stored in KV) and skips it
+# if so, so extra triggers are cheap.
+#
+# 00:10 UTC = 08:10 Beijing  (primary)
+# 00:40 UTC = 08:40 Beijing  (retry 1)
+# 01:30 UTC = 09:30 Beijing  (retry 2)
+# ---------------------------------------------------------------------------
+[triggers]
+crons = ["10 0 * * *", "40 0 * * *", "30 1 * * *"]
+
+# ---------------------------------------------------------------------------
+# Observability — keep Workers logs for debugging.
+# ---------------------------------------------------------------------------
+[observability]
+enabled = true
+
+# ---------------------------------------------------------------------------
+# KV binding — used to record per-account daily success so retries skip
+# accounts that already checked in today.
+#
+# To create:
+#   wrangler kv namespace create CHECKIN_KV
+# Then paste the returned id below.
+# ---------------------------------------------------------------------------
+[[kv_namespaces]]
+binding = "CHECKIN_KV"
+id = "c259937612924240985a4936ab447e23"
+
+# ---------------------------------------------------------------------------
+# Secrets (DO NOT put real values here — set via `wrangler secret put`):
+#
+#   ACCOUNTS              JSON array, see README. The only required secret.
+#   FEISHU_WEBHOOK_URL    Feishu custom bot incoming webhook URL.
+#   FEISHU_WEBHOOK_SECRET Feishu bot signing secret (optional but recommended).
+#   MANUAL_TRIGGER_KEY    Random string; required to hit /trigger from browser.
+# ---------------------------------------------------------------------------
+
+# Non-secret tunables can live as plain vars:
+[vars]
+ANYROUTER_URL = "https://anyrouter.top/"
+# A short HTML/text snippet that ONLY appears when logged in. Used to detect
+# whether the cookie is still valid. Override via `wrangler secret put` if you
+# don't want to commit the literal string. See README §Logged-in marker.
+LOGGED_IN_MARKER = "当前余额"
+# Comma-separated extra markers; if ANY match, treat as logged in.
+LOGGED_IN_MARKER_ALT = "Logout,logout,sign out,Sign out,个人中心,用户中心"
