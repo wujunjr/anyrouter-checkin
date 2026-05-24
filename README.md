@@ -1,83 +1,137 @@
 # anyrouter-checkin
 
-Cloudflare Worker that performs the daily anyrouter.top check-in for one or more accounts. Runs on a cron trigger from Cloudflare's edge (no VPN/proxy needed — the request originates from outside China). Sends a Feishu notification with the per-account result.
+Daily auto check-in for [anyrouter.top](https://anyrouter.top) (Claude Code 免费共享平台), running on Cloudflare Workers' free tier.
 
-- **Runtime:** Cloudflare Workers (free tier)
-- **Schedule:** 08:10 / 08:40 / 09:30 Beijing time (primary + 2 retries)
-- **Credentials:** session cookie per account, stored as a Workers Secret
-- **Notifications:** Feishu custom bot (signed)
-- **Idempotency:** KV namespace records daily success so retry crons skip accounts already done
+[![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/wujunjr/anyrouter-checkin)
 
-## Why "just visit the home page" is enough
+**What it does:** Every morning at 08:10 Beijing time, signs in to anyrouter.top for one or more accounts, then sends a Feishu (Lark) notification with each account's balance.
 
-anyrouter.top auto-signs you in for the day on any authenticated request to the home page — there is no separate check-in API to call. The Worker GETs `https://anyrouter.top/` with your cookie and looks for a string in the response that only appears when logged in (e.g. "当前余额"). If that marker is present the cookie is valid and check-in happened.
+**Why it's interesting:** anyrouter sits behind Aliyun WAF's `acw_sc__v2` JavaScript challenge and the real check-in is a JSON API call gated by both session cookie and a `new-api-user` header. This repo includes:
 
-## Cookie lifecycle
+- A pure-TypeScript reimplementation of the Aliyun acw_sc__v2 challenge solver (no headless browser, runs in a Worker)
+- Auto-renewal of session cookies via the server's rolling `Set-Cookie`
+- Cookie expiry tracking with a "expiring soon" warning in the Feishu message
+- Multi-account JSON config — adding a third account is one secret update, zero code changes
+- Free forever: Cloudflare Workers free tier covers 100,000 invocations/day and Cron Triggers
 
-anyrouter.top issues a `session` cookie that lasts **~30 days** from when it was created. The cookie value is a gorilla/sessions-style blob whose first base64 field is the unix timestamp of issuance, so the Worker can compute its remaining lifetime without contacting any other service.
+---
 
-The Worker handles the cookie lifecycle in three ways:
+## 5-minute deployment
 
-1. **Auto-renewal via `Set-Cookie` (方案 B)** — every check-in inspects the response for refreshed cookies. If the server returns an updated `session` (or any cookie we sent), the new value is merged into the Cookie header and saved to KV (key: `cookie:<account>`). The next check-in uses the refreshed cookie automatically. If anyrouter uses rolling expiry (which many gorilla/sessions deployments do), this means the cookie never expires in practice.
-2. **Expiry warning** — each notification includes `Nd left` per account. When the remaining lifetime drops to **≤ 3 days**, the title gets a ⏰ flag and a loud reminder line appears at the top of the message.
-3. **Manual rotation** — when you see the ⏰ warning, log in to anyrouter in a browser, grab the new `session` cookie (DevTools → Application → Cookies), update `accounts.json`, and run `wrangler secret put ACCOUNTS` again. No code change, no redeploy.
-
-The bootstrap cookie in the `ACCOUNTS` secret is only used until the first renewal lands in KV. After that the KV value takes priority. To force a fresh start (e.g. you put a brand-new cookie into ACCOUNTS), delete the KV entry: `wrangler kv key delete cookie:<account-name> --binding CHECKIN_KV`.
-
-## Adding or rotating accounts
-
-Accounts live as JSON in the single `ACCOUNTS` secret:
-
-```json
-[
-  { "name": "alice", "cookie": "session=AAA; foo=BBB" },
-  { "name": "bob",   "cookie": "session=CCC" }
-]
-```
-
-To add a third account or rotate a cookie:
+Skip ahead to [Detailed setup](#detailed-setup) if anything below is unclear.
 
 ```bash
-# Write the JSON to a file (do NOT commit it):
-$EDITOR accounts.json
+# Prerequisites: Cloudflare account, Node 20+, a Feishu group with a custom-bot webhook
+git clone https://github.com/wujunjr/anyrouter-checkin.git
+cd anyrouter-checkin
+npm install
+npx wrangler login
 
-# Push to Cloudflare (will prompt and read from stdin):
-wrangler secret put ACCOUNTS < accounts.json
+# Create the KV namespace (paste the printed id into wrangler.toml)
+npx wrangler kv namespace create CHECKIN_KV
 
-# Remove the local copy:
-rm accounts.json
+# Set secrets
+echo '[{"name":"me","userId":"<your numeric userId>","cookie":"session=<your-session-cookie>"}]' \
+  | npx wrangler secret put ACCOUNTS
+echo 'https://open.feishu.cn/open-apis/bot/v2/hook/<your-uuid>' \
+  | npx wrangler secret put FEISHU_WEBHOOK_URL
+node -e "console.log(require('crypto').randomBytes(24).toString('hex'))" \
+  | npx wrangler secret put MANUAL_TRIGGER_KEY
+
+# Deploy
+npx wrangler deploy
+
+# Verify
+curl "https://anyrouter-checkin.<your-subdomain>.workers.dev/trigger?key=<the-hex-from-above>"
 ```
 
-No code change, no redeploy required.
+If the curl returns `{"ok":true,"balance":"$25.00 ...","status":"Signed in successfully — OK"}`, you're done. Tomorrow at 08:10 Beijing time it runs automatically.
 
-### How to get a cookie
+---
 
-1. Open https://anyrouter.top in a browser (with VPN if needed) and log in.
-2. Open DevTools → Console.
-3. Run `document.cookie` and copy the full string.
-4. Paste as the `cookie` value in `ACCOUNTS`.
+## How it works
 
-Cookies typically last weeks to months. When notifications show `Cookie likely expired` for an account, re-fetch the cookie and run `wrangler secret put ACCOUNTS` again.
+```
+                  ┌────────────────────────────────────────────────────┐
+ Cron Trigger     │                                                    │
+ (UTC 00:10)      │  Cloudflare Worker                                 │
+       │          │                                                    │
+       ▼          │  ┌─────────────────┐    ┌──────────────────────┐   │
+ ┌─────────┐      │  │ For each account│    │ KV: renewed cookie   │   │
+ │ accounts│──────┼──▶│ from ACCOUNTS  │◀──▶│ KV: today's success  │   │
+ │ secret  │      │  └────┬────────────┘    └──────────────────────┘   │
+ └─────────┘      │       │                                            │
+                  │       │ 1. GET / (warm up WAF challenge)           │
+                  │       │ 2. POST /api/user/sign_in                  │
+                  │       │ 3. GET  /api/user/self  (read balance)     │
+                  │       │                                            │
+                  │       ▼                                            │
+                  │  ┌────────────────────┐                            │
+                  │  │ Feishu webhook     │──────▶ your group          │
+                  │  └────────────────────┘                            │
+                  └────────────────────────────────────────────────────┘
+```
 
-## First-time deployment
+### The three HTTP requests, in detail
 
-### 1. Cloudflare prerequisites
+1. **Warm-up GET to `https://anyrouter.top/`.** Returns the Aliyun WAF JavaScript challenge: `var arg1='...';` + obfuscated code that sets `document.cookie = "acw_sc__v2=..."` and reloads. The Worker reproduces the algorithm in `src/waf.ts` (permutation table + XOR) and merges `acw_sc__v2`, `acw_tc`, `cdn_sec_tc` into the Cookie header.
+2. **POST `/api/user/sign_in`** with `new-api-user: <userId>` header. This is the actual check-in. The server responds `{"success":true,"message":""}`. If it instead returns another WAF challenge, the inner `apiCallWithWaf` wrapper re-solves and retries once.
+3. **GET `/api/user/self`** to read the post-check-in `quota` field, which goes into the notification message as the human-friendly balance.
 
-- A free Cloudflare account (you already have one).
-- Install Node 20+ and the Wrangler CLI:
+Up to 5 outer attempts with exponential backoff (1s, 2.5s, 5s, 8s). Cron fires three times each morning (08:10, 08:40, 09:30 Beijing time); KV records daily success so retry cron passes skip accounts that already finished.
 
-  ```bash
-  npm install
-  npx wrangler login
-  ```
+### Cookie auto-renewal
 
-### 2. Create the KV namespace
+Every response is scanned for `Set-Cookie`. When the server sends a refreshed `session=`, the new value is merged into the Cookie header and written to `cookie:<account>` in KV. The next run prefers the KV-stored cookie over the bootstrap one in `ACCOUNTS`. anyrouter uses rolling expiry, so in practice the cookie should never actually expire.
+
+The session value also carries an issuance timestamp; the Worker decodes it (`atob`) to compute days remaining and adds a ⏰ flag to the Feishu message when fewer than 3 days are left, so you have time to refresh the cookie before it dies.
+
+---
+
+## Detailed setup
+
+### 1. Get your session cookie
+
+1. Open https://anyrouter.top in a browser (VPN required from inside China) and log in.
+2. Open DevTools → **Application** tab → **Cookies** → `https://anyrouter.top`.
+3. Find the row named `session`. Copy its full `Value` (it's a long base64-ish string).
+
+### 2. Get your `userId` (the `new-api-user` header)
+
+1. With the same browser still logged in, open DevTools → **Network** tab.
+2. Refresh anyrouter.top. In the filter bar, type `api`.
+3. Click any of the `/api/...` requests in the list.
+4. Look at the **Request Headers** section. Find `new-api-user: <number>`. That number is your `userId`.
+
+It's typically 5–6 digits. Save it as a string when writing the ACCOUNTS JSON below.
+
+### 3. Set up Feishu webhook
+
+Two flavors are supported. The Worker auto-detects which to use from the URL.
+
+**Custom bot (recommended for personal use).** In a group: top-right menu → 设置 → 群机器人 → 添加机器人 → 自定义机器人. Optionally enable 签名校验 and copy the secret. The webhook URL looks like `https://open.feishu.cn/open-apis/bot/v2/hook/<uuid>`. The Worker sends a rich interactive card with green/red status, per-account details, and the cookie-expiry warning.
+
+**Feishu Flow / 飞书流程.** If your URL is `https://www.feishu.cn/flow/api/trigger-webhook/<id>`, the Worker sends a flat JSON object whose top-level fields you can reference inside the Flow:
+
+| Field | Meaning |
+|---|---|
+| `title` | e.g. "✅ anyrouter 签到 2/2" |
+| `message` | multi-line per-account summary with balance |
+| `status` | `success` / `failure` / `partial` |
+| `ok` | true if every account succeeded |
+| `okCount` / `failCount` / `total` | counts |
+| `accounts[]` | per-account details: `name`, `ok`, `status`, `balance`, `cookieDaysLeft`, etc. |
+| `cookieExpiringSoon` | true if any account's cookie ≤ 3 days from expiry |
+
+In the Flow's notification node, reference whichever field is most useful — `{{message}}` for a clean summary, or the full incoming JSON for diagnostics.
+
+### 4. Create the KV namespace
 
 ```bash
 npx wrangler kv namespace create CHECKIN_KV
 ```
 
-Wrangler prints something like:
+It prints:
 
 ```
 [[kv_namespaces]]
@@ -85,159 +139,178 @@ binding = "CHECKIN_KV"
 id = "abcd1234ef5678..."
 ```
 
-Copy that `id` into `wrangler.toml` (replace `REPLACE_WITH_KV_NAMESPACE_ID`).
+Copy the `id` into `wrangler.toml` (replace `REPLACE_WITH_KV_NAMESPACE_ID`).
 
-### 3. Set secrets
+### 5. Set secrets
 
-```bash
-# Required: account list (JSON array)
-wrangler secret put ACCOUNTS
-
-# Required: Feishu webhook URL
-wrangler secret put FEISHU_WEBHOOK_URL
-
-# Optional but recommended: Feishu signing secret
-wrangler secret put FEISHU_WEBHOOK_SECRET
-
-# Required for /trigger and /status endpoints — pick a long random string
-wrangler secret put MANUAL_TRIGGER_KEY
-```
-
-You can generate a random key with:
+Each secret is one command. Pipe values via stdin to avoid putting them on the command line (where they'd be visible in shell history).
 
 ```bash
-node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"
+# Accounts — one JSON array entry per account
+echo '[
+  {"name":"alice", "userId":"172222", "cookie":"session=AAA"},
+  {"name":"bob",   "userId":"171765", "cookie":"session=BBB"}
+]' | npx wrangler secret put ACCOUNTS
+
+# Feishu webhook (Custom Bot or Flow URL — both work)
+echo "https://open.feishu.cn/open-apis/bot/v2/hook/your-uuid" \
+  | npx wrangler secret put FEISHU_WEBHOOK_URL
+
+# Optional: Feishu signing secret (only for Custom Bot with signature verification)
+echo "your-feishu-signing-secret" | npx wrangler secret put FEISHU_WEBHOOK_SECRET
+
+# Manual trigger key — pick a long random string
+node -e "console.log(require('crypto').randomBytes(24).toString('hex'))" \
+  | npx wrangler secret put MANUAL_TRIGGER_KEY
 ```
 
-### 4. Set the logged-in marker
+**PowerShell users:** replace `echo ... |` with `Get-Content file.txt -Raw | ...`, or use `'json string' | npx wrangler secret put NAME` (single-quoted to avoid PowerShell variable expansion).
 
-Look at the HTML of anyrouter.top **while logged in** (Ctrl+U) and find a short substring that only appears in that state — e.g. `退出登录`, `Logout`, your username, etc.
-
-Edit the `LOGGED_IN_MARKER` value in `wrangler.toml` (it's not a secret because it's a stable feature of the page, not an identifier).
-
-### 5. Deploy
+### 6. Deploy and verify
 
 ```bash
 npx wrangler deploy
 ```
 
-Your Worker is now live. By default it has a URL like `https://anyrouter-checkin.<your-subdomain>.workers.dev` — note it for the next step.
+Note the deployed URL (e.g. `https://anyrouter-checkin.your-subdomain.workers.dev`).
 
-### 6. Verify
-
-Hit the manual trigger from your machine:
+Trigger a manual run to confirm everything works:
 
 ```bash
-curl "https://anyrouter-checkin.<your-subdomain>.workers.dev/trigger?key=<MANUAL_TRIGGER_KEY>"
+curl "https://anyrouter-checkin.your-subdomain.workers.dev/trigger?key=<your-MANUAL_TRIGGER_KEY>"
 ```
 
-You should get a JSON array with one entry per account showing `ok: true`, and a Feishu card should land in your group within a few seconds.
+Expected result: a JSON array with `"ok": true` and a `"balance"` field for each account, plus a Feishu message arriving in seconds.
 
-If `ok: false` and the status mentions `Cookie likely expired`, the marker check failed — see Troubleshooting below.
+---
 
-## Feishu bot setup
+## Day-to-day operations
 
-Two webhook flavors are supported. The Worker auto-detects which to use from the URL.
+### Add a new account
 
-### Option A: Custom Bot (group robot)
+Re-upload the `ACCOUNTS` secret with one more JSON entry. No code change, no redeploy.
 
-1. In a Feishu group: top-right menu → 设置 → 群机器人 → 添加机器人 → 自定义机器人.
-2. Name it (e.g. "签到通知") and add it.
-3. In the "安全设置" section, choose **签名校验** and copy the secret.
-4. Copy the webhook URL — it will look like `https://open.feishu.cn/open-apis/bot/v2/hook/<uuid>`.
-5. Set both:
-   - `wrangler secret put FEISHU_WEBHOOK_URL`
-   - `wrangler secret put FEISHU_WEBHOOK_SECRET`
+```bash
+echo '[
+  {"name":"alice","userId":"172222","cookie":"session=AAA"},
+  {"name":"bob","userId":"171765","cookie":"session=BBB"},
+  {"name":"carol","userId":"180001","cookie":"session=CCC"}
+]' | npx wrangler secret put ACCOUNTS
+```
 
-Sends a rich interactive card with green/red status per account.
+### Refresh an expired cookie
 
-### Option B: Feishu Flow / 飞书流程
+When the ⏰ warning appears in Feishu (or you see `Cookie likely expired` errors), grab a fresh `session` cookie via DevTools and run `wrangler secret put ACCOUNTS` again with the updated JSON. Also clear the KV-cached cookie so the new one takes effect immediately:
 
-If your webhook URL looks like `https://www.feishu.cn/flow/api/trigger-webhook/<id>`, the Worker will send a flat JSON payload at the top level with these fields:
+```bash
+npx wrangler kv key delete "cookie:alice" --binding CHECKIN_KV
+```
 
-| Field        | Type   | Meaning                                          |
-|--------------|--------|--------------------------------------------------|
-| `title`      | string | e.g. "✅ anyrouter 签到 2/2"                     |
-| `summary`    | string | same as title                                    |
-| `subject`    | string | same as title                                    |
-| `message`    | string | multi-line per-account summary                   |
-| `content`    | string | same as message                                  |
-| `text`       | string | same as message                                  |
-| `details`    | string | same as message                                  |
-| `body`       | string | same as message                                  |
-| `status`     | string | `success` / `failure` / `partial`                |
-| `ok`         | bool   | true if every account succeeded                  |
-| `success`    | bool   | same as ok                                       |
-| `okCount`    | int    | accounts that succeeded                          |
-| `failCount`  | int    | accounts that failed                             |
-| `total`      | int    | total accounts                                   |
-| `accounts`   | array  | `[{name, ok, skipped, status, httpStatus, ...}]` |
-| `trigger`    | string | `cron` or `manual`                               |
-| `timestamp`  | string | ISO 8601                                         |
+In practice the rolling-renewal mechanism (see [How it works](#how-it-works)) keeps cookies fresh as long as the Worker runs at least once every 30 days, so manual rotation should be rare.
 
-When designing the Flow, reference whichever of these field names matches your trigger node's variable definitions. Most Flow templates accept `title` + `content` or `message`.
+### See what happened today
 
-Signing is not used for Flow webhooks — leave `FEISHU_WEBHOOK_SECRET` unset.
+```bash
+# Real-time logs (run before triggering a manual check)
+npx wrangler tail
 
-## GitHub Actions deployment (optional)
+# JSON dump of today's KV state — which accounts succeeded?
+curl "https://anyrouter-checkin.your-subdomain.workers.dev/status?key=<KEY>"
+```
 
-`.github/workflows/deploy.yml` deploys on every push to `main`. To enable:
+### Manual trigger
 
-1. Push this repo to GitHub.
-2. In repo settings → Secrets and variables → Actions, add:
-   - `CLOUDFLARE_API_TOKEN` — create at https://dash.cloudflare.com/profile/api-tokens with the "Edit Workers" template.
-   - `CLOUDFLARE_ACCOUNT_ID` — find in the right sidebar of any Workers page in the dashboard.
-3. Push to `main`.
+```bash
+curl "https://anyrouter-checkin.your-subdomain.workers.dev/trigger?key=<KEY>"
+```
 
-Note: deploys via Actions only push the **code**. Secrets (`ACCOUNTS` etc.) stay where you set them with `wrangler secret put`. This is intentional — rotating a cookie should not require a git commit, and you should never have plaintext cookies in CI logs.
+Manual triggers re-run every account regardless of KV state, useful for debugging.
 
-## Operating
+### CI/CD via GitHub Actions
 
-- **View logs in real time:** `npx wrangler tail`
-- **Manually trigger:** `curl "<worker-url>/trigger?key=<KEY>"`
-- **Check today's KV state:** `curl "<worker-url>/status?key=<KEY>"`
-- **Inspect / clear KV:** `npx wrangler kv key list --binding CHECKIN_KV` / `npx wrangler kv key delete <key> --binding CHECKIN_KV`
+`.github/workflows/deploy.yml` deploys on push to `main`. Enable by adding two repo secrets:
+
+- `CLOUDFLARE_API_TOKEN` — create at [Cloudflare → API Tokens](https://dash.cloudflare.com/profile/api-tokens) using the **Edit Cloudflare Workers** template.
+- `CLOUDFLARE_ACCOUNT_ID` — visible in the right sidebar of any Workers page in the dashboard.
+
+The workflow only pushes code. Secrets (`ACCOUNTS`, `FEISHU_WEBHOOK_URL`, `MANUAL_TRIGGER_KEY`) stay in Cloudflare and are never logged by CI.
+
+---
 
 ## Troubleshooting
 
-### "Cookie likely expired — no logged-in marker found"
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| `Skipping invalid account entry (need name, cookie, userId)` | ACCOUNTS JSON missing `userId` field | Re-run `wrangler secret put ACCOUNTS` with the field added |
+| `WAF challenge persisted after solving` (5 attempts) | Magic tables changed *or* IP-binding tightened | Update `unsbox` / `xorHex` in `src/waf.ts` (see [Updating the WAF tables](#updating-the-waf-tables) below); usually a transient WAF glitch — retry in 10 minutes |
+| `sign_in HTTP 401/403` | Session cookie expired or `userId` wrong | Re-fetch cookie from browser; verify `new-api-user` header matches in DevTools |
+| `sign_in HTTP 200` with `success: false` and message `"已签到"` | Already signed in today — not an error | No action; balance still reported correctly |
+| `balance` field missing in result JSON | `/api/user/self` returned an unexpected shape | Inspect `wrangler tail` output for the `user/self HTTP 200 body=...` line and adjust field-name lookup in `checkin.ts` `pickNumber(...)` |
+| Feishu webhook returns code 19021 | Wrong `FEISHU_WEBHOOK_SECRET` | Resync the signing secret from the bot settings page |
+| Feishu webhook never arrives | Webhook URL wrong, or Flow trigger node has no variables wired | Check `wrangler tail` for `Feishu webhook (flow|bot) delivered: HTTP 200` |
+| Cron never fires | Worker not deployed, or cron disabled in dashboard | Check Cloudflare → Workers → your worker → Triggers tab |
 
-Most common cause: the cookie expired, or the marker string in `wrangler.toml` doesn't actually appear on the page anymore.
+### Updating the WAF tables
 
-1. Re-log in to anyrouter.top in your browser.
-2. Look at the page source (Ctrl+U) and confirm `LOGGED_IN_MARKER` is present in the HTML.
-3. Refresh the cookie via `document.cookie` and update the `ACCOUNTS` secret.
+If anyrouter's WAF deployment changes its tables (very rare), grab a fresh challenge page and read the JS:
 
-The failed-attempt notification includes a 400-character excerpt of the response body so you can see what the server returned.
+```bash
+curl --compressed "https://anyrouter.top/" -o challenge.html
+```
 
-### Feishu webhook returns an error
+Inside `challenge.html` find `var m=[0xf,0x23,...]` (40 hex numbers, the `unsbox` table) and `L(0x115)` resolved to a 40-char hex string (the XOR key). Either:
 
-- `19021` = signature error → recheck `FEISHU_WEBHOOK_SECRET` matches what's shown in the bot settings.
-- `9499` = invalid request → URL likely wrong.
-- HTTP 404 → URL wrong.
+- Patch the defaults in `src/waf.ts` and redeploy, or
+- Override at runtime by setting the `ACW_UNSBOX` and `ACW_XOR_HEX` env vars in `wrangler.toml` `[vars]`.
 
-### Cron didn't fire
+---
 
-- Confirm the schedule in `wrangler.toml`: `crons = ["10 0 * * *", "40 0 * * *", "30 1 * * *"]` (UTC). Beijing time = UTC + 8.
-- Check Cloudflare dashboard → Workers → your worker → Triggers → Cron Triggers tab. Recent invocations are listed there.
-- Cron events can be delayed by a few minutes — that's normal.
+## FAQ
 
-## Security notes
+**Q: Does this work outside China?**
+Cloudflare Workers run in CF's global edge, which is reachable from anyrouter.top with no VPN required. The Worker itself is what hits anyrouter; you only need a VPN/proxy to manually log in and grab the cookie initially.
 
-- Cookies are session credentials. Never paste them into chats, screenshots, or commits.
-- The `.dev.vars` file is gitignored — use `.dev.vars.example` as a template.
-- The `MANUAL_TRIGGER_KEY` protects `/trigger` and `/status`. Pick something long (24+ random bytes) and treat it like any other secret.
-- The Worker logs account names and HTTP status codes but **never** logs cookies.
-- Worker secrets are encrypted at rest by Cloudflare and only decrypted at execution time.
+**Q: Is my cookie safe?**
+Cookies live as encrypted Cloudflare Workers Secrets, decrypted only at execution time. They never appear in logs (we log only `name` and HTTP status), CI never sees them, and the repo's `.gitignore` blocks the typical leaks (`accounts.json`, `.dev.vars`). Treat your `session` cookie like a password.
 
-## Layout
+**Q: What does the +$25/day actually look like?**
+anyrouter stores quota in 1/500000-USD units. A successful check-in increments your `quota` by 12,500,000 (= $25). The Worker formats this as `$25.00 (raw 12500000)` in the Feishu message.
+
+**Q: Can I sign in to other "new-api" sites (oneapi, etc.)?**
+Probably, with two changes: (a) update `ANYROUTER_URL` in `wrangler.toml`, (b) verify the WAF and API shape are the same. The acw_sc__v2 algorithm is shared across many Aliyun-protected sites, but the `new-api-user` header pattern and `/api/user/sign_in` endpoint are specific to the [new-api](https://github.com/QuantumNous/new-api) project's deployments.
+
+**Q: Why Cloudflare Workers and not GitHub Actions / a VPS?**
+Workers are free forever for this workload (well within 100k invocations/day), run on edge nodes outside China so no proxy hop is needed, and have built-in cron triggers. GitHub Actions would also work; a VPS is overkill.
+
+**Q: I want to read the message in English / change the timezone / customize the format.**
+Most of the customization lives in `src/notify.ts` (Feishu card builder) and `wrangler.toml` (cron schedule, marker strings). The cron format in `wrangler.toml` is UTC; `0 10 * * *` is 08:10 Beijing time.
+
+---
+
+## Project structure
 
 ```
 src/
-  index.ts     # Worker entrypoint + scheduled() + HTTP routes
-  checkin.ts   # Per-account fetch + retry + marker validation
-  notify.ts    # Feishu signed-webhook client and card builder
-  types.ts     # Shared types & env binding shape
-wrangler.toml  # Worker config (cron, KV, vars)
-.github/workflows/deploy.yml  # CI deploy on push to main
+  index.ts     # Worker entrypoint (scheduled + fetch handlers + /trigger /status routes)
+  checkin.ts   # Per-account flow: WAF warmup → sign_in → user/self
+  waf.ts       # Aliyun acw_sc__v2 challenge solver
+  notify.ts    # Feishu Custom Bot + Flow webhook payload builders
+  types.ts     # Env / Account / CheckinResult interfaces
+wrangler.toml                       # Worker config (cron, KV, vars)
+.github/workflows/deploy.yml        # GitHub Actions auto-deploy on push to main
+.dev.vars.example                   # Template for local-dev secrets
 ```
+
+About 850 lines of TypeScript total.
+
+---
+
+## License
+
+MIT. Use it, fork it, learn from it. No warranty — if Aliyun changes its WAF algorithm tomorrow and your check-in fails, you get to keep both pieces.
+
+---
+
+## Credits
+
+The Aliyun acw_sc__v2 challenge has been reverse-engineered by many people over the years. This implementation is independent but the algorithm is identical to what's documented at [SergioJune/spider-study](https://github.com/SergioJune/spider-study) and many other repos.
