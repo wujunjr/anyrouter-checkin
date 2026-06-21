@@ -17,6 +17,10 @@ function renewedCookieKey(name: string): string {
   return `cookie:${name}`;
 }
 
+function renewedAccessTokenKey(name: string): string {
+  return `access-token:${name}`;
+}
+
 // ---------------------------------------------------------------------------
 // Public entry — one account, with retry.
 // ---------------------------------------------------------------------------
@@ -39,8 +43,35 @@ export async function checkinOne(account: Account, env: Env): Promise<CheckinRes
   const startedAt = Date.now();
 
   const renewed = await env.CHECKIN_KV.get(renewedCookieKey(account.name));
+  const renewedAccessToken = await env.CHECKIN_KV.get(renewedAccessTokenKey(account.name));
   let cookieHeader = renewed ?? account.cookie;
   let cookieRenewed = false;
+  let accessTokenRenewed = false;
+  let activeAccount: Account = {
+    ...account,
+    accessToken: renewedAccessToken ?? account.accessToken,
+  };
+  let authRecoveryAttempted = false;
+
+  // Per-account site. Accounts without baseUrl fall back to ANYROUTER_URL, so
+  // existing anyrouter accounts behave exactly as before.
+  const base = account.baseUrl ?? env.ANYROUTER_URL;
+  const signInUrl = resolveApiUrl(
+    base,
+    account.signInPath,
+    !!account.baseUrl,
+    env.SIGN_IN_API_URL,
+    "/api/user/sign_in",
+  );
+  const selfUrl = resolveApiUrl(
+    base,
+    account.selfPath,
+    !!account.baseUrl,
+    env.USER_SELF_API_URL,
+    "/api/user/self",
+  );
+  const loginUrl = new URL(account.loginPath ?? "/api/user/login", base).toString();
+  const tokenUrl = new URL("/api/user/token", base).toString();
 
   let lastErr = "";
   let lastHttpStatus = 0;
@@ -55,7 +86,7 @@ export async function checkinOne(account: Account, env: Env): Promise<CheckinRes
 
     try {
       // -- Step 1: WAF warm-up --
-      const warm = await wafWarmup(account, cookieHeader, env);
+      const warm = await wafWarmup(activeAccount, cookieHeader, env, base);
       cookieHeader = warm.cookieHeader;
       if (warm.fatal) {
         lastErr = warm.fatal;
@@ -65,19 +96,45 @@ export async function checkinOne(account: Account, env: Env): Promise<CheckinRes
         continue;
       }
 
-      // -- Step 2: POST sign-in --
-      const signInUrl =
-        env.SIGN_IN_API_URL ?? new URL("/api/user/sign_in", env.ANYROUTER_URL).toString();
+      // -- Step 2: sign-in / check-in. POST by default; native New-API
+      //    check-in routes (e.g. muyuan.do's /api/user/checkin) may instead be
+      //    GET. Try the configured/default verb; if the route rejects it
+      //    (404/405) transparently retry with the other verb, so we don't need
+      //    to know up-front which one the site expects. Pin it via signInMethod
+      //    once known to skip the extra request. --
+      const primaryMethod: "GET" | "POST" = account.signInMethod ?? "POST";
       const signOut = await apiCallWithWaf(
         signInUrl,
-        "POST",
-        account,
+        primaryMethod,
+        activeAccount,
         cookieHeader,
         env,
+        base,
       );
       cookieHeader = signOut.cookieHeader;
       if (signOut.cookieRenewed) cookieRenewed = true;
-      const signRes = signOut.response;
+      let signRes = signOut.response;
+
+      if (signRes.status === 404 || signRes.status === 405) {
+        const altMethod: "GET" | "POST" = primaryMethod === "POST" ? "GET" : "POST";
+        console.log(
+          `[${account.name}] sign-in ${primaryMethod} → HTTP ${signRes.status}; retrying as ${altMethod}`,
+        );
+        const altOut = await apiCallWithWaf(
+          signInUrl,
+          altMethod,
+          activeAccount,
+          cookieHeader,
+          env,
+          base,
+        );
+        cookieHeader = altOut.cookieHeader;
+        if (altOut.cookieRenewed) cookieRenewed = true;
+        // Only adopt the alt result if it cleared the method/route rejection.
+        if (altOut.response.status !== 404 && altOut.response.status !== 405) {
+          signRes = altOut.response;
+        }
+      }
       console.log(
         `[${account.name}] sign_in HTTP ${signRes.status} body=${truncate(signRes.body, 300)}`,
       );
@@ -90,24 +147,105 @@ export async function checkinOne(account: Account, env: Env): Promise<CheckinRes
         lastExcerpt = truncate(signRes.body, MAX_EXCERPT_LEN);
         continue; // retryable
       }
-      if (signRes.status >= 400) {
-        // 401 / 403 / 404 — almost certainly cookie expired or new-api-user wrong
+      const signParsed = safeJson(signRes.body);
+      const signMessage = pickString(signParsed, ["message", "msg", "data"]) ?? "";
+      const signSuccess = pickBool(signParsed, ["success"]) ?? null;
+      const alreadyToday =
+        containsAny(signMessage, ["\u5df2\u7b7e\u5230", "\u5df2\u7ecf\u7b7e\u5230", "\u4eca\u65e5\u5df2\u7b7e\u5230"]) ||
+        /already.+sign|already.+check/i.test(signMessage) ||
+        (signSuccess === false && signMessage.includes("\u5df2"));
+      const signAcceptedByBody =
+        signSuccess === true ||
+        alreadyToday ||
+        containsAny(signMessage, ["\u7b7e\u5230\u6210\u529f", "\u7b7e\u5230\u5df2\u5b8c\u6210"]) ||
+        /check.?in.+success|signed.+in/i.test(signMessage);
+
+      if (!signAcceptedByBody && isAuthFailure(signRes.status, signParsed, signMessage)) {
+        if (!authRecoveryAttempted) {
+          authRecoveryAttempted = true;
+          const recovered = await recoverAuthentication(
+            activeAccount,
+            cookieHeader,
+            env,
+            base,
+            loginUrl,
+            tokenUrl,
+          );
+          cookieHeader = recovered.cookieHeader;
+          if (recovered.cookieRenewed) cookieRenewed = true;
+          if (recovered.accessToken) {
+            activeAccount = { ...activeAccount, accessToken: recovered.accessToken };
+            accessTokenRenewed = true;
+          }
+          if (recovered.ok) {
+            console.log(`[${account.name}] authentication recovered; retrying check-in`);
+            continue;
+          }
+          return finalize(
+            {
+              account: account.name,
+              ok: false,
+              status: `${signRes.status ? `sign_in HTTP ${signRes.status}; ` : ""}${recovered.status}`,
+              httpStatus: signRes.status,
+              bodyBytes: signRes.bodyBytes,
+              durationMs: Date.now() - startedAt,
+              attempts: attempt,
+              excerpt: truncate(signRes.body, MAX_EXCERPT_LEN),
+              cookieRenewed,
+              accessTokenRenewed,
+            },
+            cookieHeader,
+            env,
+            activeAccount,
+          );
+        }
+      }
+
+      if (signSuccess === false && !signAcceptedByBody) {
         return finalize(
           {
             account: account.name,
             ok: false,
-            status: `sign_in HTTP ${signRes.status}`,
+            status: `sign_in rejected${signMessage ? `: ${signMessage}` : ""}`,
             httpStatus: signRes.status,
             bodyBytes: signRes.bodyBytes,
             durationMs: Date.now() - startedAt,
             attempts: attempt,
             excerpt: truncate(signRes.body, MAX_EXCERPT_LEN),
             cookieRenewed,
+            accessTokenRenewed,
           },
           cookieHeader,
           env,
-          account,
+          activeAccount,
         );
+      }
+
+      if (signRes.status >= 400) {
+        if (signAcceptedByBody) {
+          console.log(
+            `[${account.name}] sign-in HTTP ${signRes.status} accepted by body message: ${signMessage}`,
+          );
+        } else {
+        // 401 / 403 / 404 — almost certainly cookie expired or new-api-user wrong
+        return finalize(
+          {
+            account: account.name,
+            ok: false,
+            status: `sign_in HTTP ${signRes.status}${signMessage ? `: ${signMessage}` : ""}`,
+            httpStatus: signRes.status,
+            bodyBytes: signRes.bodyBytes,
+            durationMs: Date.now() - startedAt,
+            attempts: attempt,
+            excerpt: truncate(signRes.body, MAX_EXCERPT_LEN),
+            cookieRenewed,
+            accessTokenRenewed,
+          },
+          cookieHeader,
+          env,
+          activeAccount,
+        );
+        }
       }
       // If the body is STILL a WAF challenge despite our retries inside
       // apiCallWithWaf, treat the outer attempt as failed and retry.
@@ -122,17 +260,9 @@ export async function checkinOne(account: Account, env: Env): Promise<CheckinRes
       // {"success": false, "message": "今日已签到"}. Both are non-error from
       // our perspective: success=true means we just got the +$25, success=false
       // with "already signed in" means it was already done today.
-      const signParsed = safeJson(signRes.body);
-      const signMessage = pickString(signParsed, ["message", "msg", "data"]) ?? "";
-      const signSuccess = pickBool(signParsed, ["success"]) ?? null;
-      const alreadyToday =
-        /已签到|已经签到|already.+sign/i.test(signMessage) ||
-        (signSuccess === false && /已/.test(signMessage));
 
       // -- Step 4: GET /api/user/self --
-      const selfUrl =
-        env.USER_SELF_API_URL ?? new URL("/api/user/self", env.ANYROUTER_URL).toString();
-      const selfOut = await apiCallWithWaf(selfUrl, "GET", account, cookieHeader, env);
+      const selfOut = await apiCallWithWaf(selfUrl, "GET", activeAccount, cookieHeader, env, base);
       cookieHeader = selfOut.cookieHeader;
       if (selfOut.cookieRenewed) cookieRenewed = true;
       const selfRes = selfOut.response;
@@ -150,9 +280,56 @@ export async function checkinOne(account: Account, env: Env): Promise<CheckinRes
         continue; // retryable
       }
       if (isWafChallenge(selfRes.body)) {
-        lastErr = "user/self returned WAF challenge after solving";
-        lastExcerpt = truncate(selfRes.body, MAX_EXCERPT_LEN);
-        continue;
+        // sign_in already succeeded above (POST returned non-WAF 200). The
+        // user/self call is purely for reading the post-checkin balance.
+        // If WAF is being flaky on this read-only endpoint after both the
+        // outer warmup and the inner apiCallWithWaf retry, the sign-in
+        // itself is still valid — we just can't display the balance.
+        //
+        // Treat this as success-with-missing-balance instead of marking the
+        // entire attempt as failed (which historically caused false ❌        // notifications even though the +$25 had already been credited).
+        console.log(
+          `[${account.name}] user/self WAF-blocked but sign_in succeeded; ` +
+            `reporting ok with no balance`,
+        );
+        const statusMsg = alreadyToday
+          ? `Already signed in today — ${signMessage || "OK"} (balance unreadable: WAF)`
+          : signSuccess === true
+            ? `Signed in successfully — ${signMessage || "OK"} (balance unreadable: WAF)`
+            : signMessage
+              ? `Signed in (server message: ${signMessage}) (balance unreadable: WAF)`
+              : "Signed in (balance unreadable: WAF)";
+        const tokenRefresh = await maybeGenerateAccessToken(
+          activeAccount,
+          cookieHeader,
+          env,
+          base,
+          tokenUrl,
+        );
+        cookieHeader = tokenRefresh.cookieHeader;
+        if (tokenRefresh.cookieRenewed) cookieRenewed = true;
+        if (tokenRefresh.accessToken) {
+          activeAccount = { ...activeAccount, accessToken: tokenRefresh.accessToken };
+          accessTokenRenewed = true;
+        }
+        return finalize(
+          {
+            account: account.name,
+            ok: true,
+            status: statusMsg,
+            httpStatus: signRes.status,
+            bodyBytes: signRes.bodyBytes + selfRes.bodyBytes,
+            durationMs: Date.now() - startedAt,
+            attempts: attempt,
+            cookieRenewed,
+            accessTokenRenewed,
+            balance: undefined,
+            reward: alreadyToday ? undefined : signMessage || undefined,
+          },
+          cookieHeader,
+          env,
+          activeAccount,
+        );
       }
       if (selfRes.status >= 400) {
         return finalize(
@@ -166,10 +343,11 @@ export async function checkinOne(account: Account, env: Env): Promise<CheckinRes
             attempts: attempt,
             excerpt: truncate(selfRes.body, MAX_EXCERPT_LEN),
             cookieRenewed,
+            accessTokenRenewed,
           },
           cookieHeader,
           env,
-          account,
+          activeAccount,
         );
       }
 
@@ -191,6 +369,20 @@ export async function checkinOne(account: Account, env: Env): Promise<CheckinRes
             ? `Signed in (server message: ${signMessage})`
             : "Signed in";
 
+      const tokenRefresh = await maybeGenerateAccessToken(
+        activeAccount,
+        cookieHeader,
+        env,
+        base,
+        tokenUrl,
+      );
+      cookieHeader = tokenRefresh.cookieHeader;
+      if (tokenRefresh.cookieRenewed) cookieRenewed = true;
+      if (tokenRefresh.accessToken) {
+        activeAccount = { ...activeAccount, accessToken: tokenRefresh.accessToken };
+        accessTokenRenewed = true;
+      }
+
       return finalize(
         {
           account: account.name,
@@ -201,12 +393,13 @@ export async function checkinOne(account: Account, env: Env): Promise<CheckinRes
           durationMs: Date.now() - startedAt,
           attempts: attempt,
           cookieRenewed,
+          accessTokenRenewed,
           balance,
           reward: alreadyToday ? undefined : signMessage || undefined,
         },
         cookieHeader,
         env,
-        account,
+        activeAccount,
       );
     } catch (err) {
       lastErr = err instanceof Error ? err.message : String(err);
@@ -224,10 +417,11 @@ export async function checkinOne(account: Account, env: Env): Promise<CheckinRes
       attempts: MAX_ATTEMPTS,
       excerpt: lastExcerpt,
       cookieRenewed,
+      accessTokenRenewed,
     },
     cookieHeader,
     env,
-    account,
+    activeAccount,
   );
 }
 
@@ -251,8 +445,255 @@ async function finalize(
   }
   const { daysLeft, expiringSoon } = analyzeCookieAge(finalCookie);
   result.cookieDaysLeft = daysLeft;
-  result.cookieExpiringSoon = expiringSoon;
+  result.cookieExpiringSoon = account.accessToken ? false : expiringSoon;
   return result;
+}
+
+// ---------------------------------------------------------------------------
+// Authentication recovery.
+// ---------------------------------------------------------------------------
+
+interface AuthRecoveryOutcome {
+  ok: boolean;
+  status: string;
+  cookieHeader: string;
+  cookieRenewed: boolean;
+  accessToken?: string;
+}
+
+async function recoverAuthentication(
+  account: Account,
+  cookieHeader: string,
+  env: Env,
+  baseUrl: string,
+  loginUrl: string,
+  tokenUrl: string,
+): Promise<AuthRecoveryOutcome> {
+  if (!account.username || !account.password) {
+    return {
+      ok: false,
+      status:
+        "authentication expired; add username/password or a valid accessToken to this account in ACCOUNTS",
+      cookieHeader,
+      cookieRenewed: false,
+    };
+  }
+
+  const login = await loginWithWaf(account, cookieHeader, env, baseUrl, loginUrl);
+  if (!login.ok) {
+    return {
+      ok: false,
+      status: `automatic login failed: ${login.status}`,
+      cookieHeader: login.cookieHeader,
+      cookieRenewed: login.cookieRenewed,
+    };
+  }
+
+  const tokenRefresh = account.autoAccessToken === false
+    ? { cookieHeader: login.cookieHeader, cookieRenewed: false }
+    : await generateAccessToken(account, login.cookieHeader, env, baseUrl, tokenUrl);
+
+  return {
+    ok: true,
+    status: tokenRefresh.accessToken
+      ? "automatic login succeeded; access token refreshed"
+      : "automatic login succeeded",
+    cookieHeader: tokenRefresh.cookieHeader,
+    cookieRenewed: login.cookieRenewed || tokenRefresh.cookieRenewed,
+    accessToken: tokenRefresh.accessToken,
+  };
+}
+
+interface LoginOutcome {
+  ok: boolean;
+  status: string;
+  cookieHeader: string;
+  cookieRenewed: boolean;
+}
+
+async function loginWithWaf(
+  account: Account,
+  cookieHeader: string,
+  env: Env,
+  baseUrl: string,
+  loginUrl: string,
+): Promise<LoginOutcome> {
+  let cookie = cookieHeader;
+  let cookieRenewed = false;
+  let first = await loginCall(loginUrl, account, cookie, baseUrl);
+  const renewed1 = mergeSetCookieIntoHeader(cookie, first.headers);
+  if (renewed1) {
+    cookie = renewed1;
+    cookieRenewed = true;
+  }
+
+  if (isWafChallenge(first.body)) {
+    const solved = solveChallengeIntoCookie(first.body, first.headers, cookie, env);
+    if (!solved.cookieHeader) {
+      return {
+        ok: false,
+        status: solved.error ?? "WAF challenge could not be solved during login",
+        cookieHeader: cookie,
+        cookieRenewed,
+      };
+    }
+    cookie = solved.cookieHeader;
+    first = await loginCall(loginUrl, account, cookie, baseUrl);
+    const renewed2 = mergeSetCookieIntoHeader(cookie, first.headers);
+    if (renewed2) {
+      cookie = renewed2;
+      cookieRenewed = true;
+    }
+  }
+
+  const parsed = safeJson(first.body);
+  const message = pickString(parsed, ["message", "msg"]) ?? "";
+  const success = pickBool(parsed, ["success"]) ?? false;
+  const require2fa = pickNestedBool(parsed, ["data", "require_2fa"]) ?? false;
+  const loginUserId = pickNestedNumber(parsed, ["data", "id"]);
+
+  if (!success) {
+    return {
+      ok: false,
+      status: `HTTP ${first.status}${message ? `: ${message}` : ""}`,
+      cookieHeader: cookie,
+      cookieRenewed,
+    };
+  }
+  if (require2fa) {
+    return {
+      ok: false,
+      status: "account requires 2FA; password-only automatic login is not possible",
+      cookieHeader: cookie,
+      cookieRenewed,
+    };
+  }
+  if (loginUserId !== undefined && String(loginUserId) !== account.userId) {
+    return {
+      ok: false,
+      status: `login returned userId ${loginUserId}, expected ${account.userId}`,
+      cookieHeader: cookie,
+      cookieRenewed,
+    };
+  }
+
+  console.log(`[${account.name}] automatic login succeeded`);
+  return { ok: true, status: "login succeeded", cookieHeader: cookie, cookieRenewed };
+}
+
+async function loginCall(
+  url: string,
+  account: Account,
+  cookieHeader: string,
+  baseUrl: string,
+): Promise<ResponseFetch> {
+  const origin = new URL(baseUrl).origin;
+  const body = JSON.stringify({ username: account.username, password: account.password });
+  return rawFetch(
+    url,
+    "POST",
+    {
+      Cookie: cookieHeader,
+      "User-Agent": account.userAgent ?? DEFAULT_UA,
+      Accept: "application/json, text/plain, */*",
+      "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+      Referer: `${origin}/login`,
+      Origin: origin,
+    },
+    body,
+  );
+}
+
+interface TokenRefreshOutcome {
+  cookieHeader: string;
+  cookieRenewed: boolean;
+  accessToken?: string;
+}
+
+async function maybeGenerateAccessToken(
+  account: Account,
+  cookieHeader: string,
+  env: Env,
+  baseUrl: string,
+  tokenUrl: string,
+): Promise<TokenRefreshOutcome> {
+  if (account.accessToken || account.autoAccessToken === false || account.baseUrl) {
+    return { cookieHeader, cookieRenewed: false };
+  }
+  return generateAccessToken(account, cookieHeader, env, baseUrl, tokenUrl);
+}
+
+async function generateAccessToken(
+  account: Account,
+  cookieHeader: string,
+  env: Env,
+  baseUrl: string,
+  tokenUrl: string,
+): Promise<TokenRefreshOutcome> {
+  const out = await apiCallWithWaf(tokenUrl, "GET", account, cookieHeader, env, baseUrl);
+  const parsed = safeJson(out.response.body);
+  const accessToken = pickString(parsed, ["data"]);
+  const success = pickBool(parsed, ["success"]) ?? false;
+
+  if (out.response.status !== 200 || !success || !accessToken) {
+    console.warn(
+      `[${account.name}] access token generation skipped: HTTP ${out.response.status} ` +
+        `body=${truncate(out.response.body, 200)}`,
+    );
+    return { cookieHeader: out.cookieHeader, cookieRenewed: out.cookieRenewed };
+  }
+
+  await env.CHECKIN_KV.put(renewedAccessTokenKey(account.name), accessToken);
+  console.log(`[${account.name}] access token cached in KV`);
+  return {
+    cookieHeader: out.cookieHeader,
+    cookieRenewed: out.cookieRenewed,
+    accessToken,
+  };
+}
+
+function solveChallengeIntoCookie(
+  body: string,
+  headers: Headers,
+  cookieHeader: string,
+  env: Env,
+): { cookieHeader?: string; error?: string } {
+  const arg1 = extractArg1(body);
+  if (!arg1) return { error: "WAF challenge detected but arg1 not extractable" };
+  let acwValue: string;
+  try {
+    acwValue = solveAcwScV2(arg1, parseUnsbox(env.ACW_UNSBOX), env.ACW_XOR_HEX || undefined);
+  } catch (err) {
+    return { error: `WAF solver failed: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  let cookie = cookieHeader;
+  const wafCookies = setCookiesAsMap(headers);
+  for (const [n, v] of Object.entries(wafCookies)) {
+    cookie = mergeCookie(cookie, n, v);
+  }
+  cookie = mergeCookie(cookie, "acw_sc__v2", acwValue);
+  return { cookieHeader: cookie };
+}
+
+function isAuthFailure(status: number, parsed: unknown, message: string): boolean {
+  if (status === 401 || status === 403) return true;
+  const success = pickBool(parsed, ["success"]);
+  if (success !== false) return false;
+  return containsAny(message.toLowerCase(), [
+    "token",
+    "access",
+    "auth",
+    "login",
+    "logged",
+    "user id",
+    "\u672a\u767b\u5f55",
+    "\u767b\u5f55",
+    "\u4ee4\u724c",
+    "\u65e0\u6548",
+    "\u7528\u6237",
+  ]);
 }
 
 // ---------------------------------------------------------------------------
@@ -271,8 +712,9 @@ async function wafWarmup(
   account: Account,
   startingCookie: string,
   env: Env,
+  baseUrl: string,
 ): Promise<WafWarmupOutcome> {
-  const first = await fetchPage(env.ANYROUTER_URL, account, startingCookie);
+  const first = await fetchPage(baseUrl, account, startingCookie);
   let cookieHeader = startingCookie;
 
   if (isWafChallenge(first.body)) {
@@ -300,7 +742,7 @@ async function wafWarmup(
     }
 
     // Merge any cookies the WAF set on the challenge response (acw_tc,
-    // cdn_sec_tc, …) plus our computed acw_sc__v2 into the header.
+    // cdn_sec_tc, — plus our computed acw_sc__v2 into the header.
     const wafCookies = setCookiesAsMap(first.headers);
     for (const [n, v] of Object.entries(wafCookies)) {
       cookieHeader = mergeCookie(cookieHeader, n, v);
@@ -315,8 +757,8 @@ async function wafWarmup(
     // Verify by re-fetching the homepage; we don't NEED the result but
     // confirming WAF passes prevents wasting a sign_in attempt that would
     // also bounce.
-    const second = await fetchPage(env.ANYROUTER_URL, account, cookieHeader, {
-      referer: env.ANYROUTER_URL,
+    const second = await fetchPage(baseUrl, account, cookieHeader, {
+      referer: baseUrl,
     });
     const renewed = mergeSetCookieIntoHeader(cookieHeader, second.headers);
     if (renewed) cookieHeader = renewed;
@@ -371,9 +813,9 @@ async function apiCall(
   method: "GET" | "POST",
   account: Account,
   cookieHeader: string,
-  env: Env,
+  baseUrl: string,
 ): Promise<ResponseFetch> {
-  const origin = new URL(env.ANYROUTER_URL).origin;
+  const origin = new URL(baseUrl).origin;
   const headers: Record<string, string> = {
     Cookie: cookieHeader,
     "User-Agent": account.userAgent ?? DEFAULT_UA,
@@ -384,6 +826,13 @@ async function apiCall(
     Referer: `${origin}/console`,
     Origin: origin,
   };
+  // When a long-lived system access token is configured, authenticate with it
+  // (Authorization: Bearer <token>) so we don't depend on the session cookie,
+  // which on some New-API sites expires within 1-2 days. New-API falls back to
+  // the access token when the session cookie is absent/expired.
+  if (account.accessToken) {
+    headers["Authorization"] = `Bearer ${account.accessToken}`;
+  }
   if (method === "POST") {
     headers["Content-Length"] = "0";
   }
@@ -409,11 +858,12 @@ async function apiCallWithWaf(
   account: Account,
   cookieHeader: string,
   env: Env,
+  baseUrl: string,
 ): Promise<{ response: ResponseFetch; cookieHeader: string; cookieRenewed: boolean }> {
   let cookieRenewed = false;
   let cookie = cookieHeader;
 
-  const first = await apiCall(url, method, account, cookie, env);
+  const first = await apiCall(url, method, account, cookie, baseUrl);
   const renewed1 = mergeSetCookieIntoHeader(cookie, first.headers);
   if (renewed1) {
     cookie = renewed1;
@@ -448,7 +898,7 @@ async function apiCallWithWaf(
       `extras=[${Object.keys(wafCookies).join(",")}]`,
   );
 
-  const second = await apiCall(url, method, account, cookie, env);
+  const second = await apiCall(url, method, account, cookie, baseUrl);
   const renewed2 = mergeSetCookieIntoHeader(cookie, second.headers);
   if (renewed2) {
     cookie = renewed2;
@@ -461,6 +911,7 @@ async function rawFetch(
   url: string,
   method: "GET" | "POST",
   headers: Record<string, string>,
+  requestBody?: string,
 ): Promise<ResponseFetch> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
@@ -469,6 +920,7 @@ async function rawFetch(
     resp = await fetch(url, {
       method,
       headers,
+      body: requestBody,
       redirect: "follow",
       signal: controller.signal,
     });
@@ -639,6 +1091,29 @@ function pickBool(o: unknown, keys: string[]): boolean | undefined {
   return undefined;
 }
 
+function pickNestedBool(o: unknown, path: string[]): boolean | undefined {
+  const v = pickPath(o, path);
+  return typeof v === "boolean" ? v : undefined;
+}
+
+function pickNestedNumber(o: unknown, path: string[]): number | undefined {
+  const v = pickPath(o, path);
+  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+}
+
+function pickPath(o: unknown, path: string[]): unknown {
+  let cur = o;
+  for (const key of path) {
+    if (!cur || typeof cur !== "object") return undefined;
+    cur = (cur as Record<string, unknown>)[key];
+  }
+  return cur;
+}
+
+function containsAny(s: string, needles: string[]): boolean {
+  return needles.some((needle) => s.includes(needle));
+}
+
 function pickNumber(o: unknown, keys: string[]): number | undefined {
   if (!o || typeof o !== "object") return undefined;
   const obj = o as Record<string, unknown>;
@@ -660,6 +1135,25 @@ function formatQuota(quota: number): string {
   return `$${usd.toFixed(2)} (raw ${quota})`;
 }
 
+/**
+ * Resolve an API endpoint URL for an account.
+ *   - If the account specifies a per-account path, use it (relative to base).
+ *   - Else if the account targets a custom site (baseUrl set), use the default
+ *     New-API path under that base (global env overrides are anyrouter-only).
+ *   - Else (default anyrouter site) honor the global env override if present.
+ */
+function resolveApiUrl(
+  base: string,
+  perAccountPath: string | undefined,
+  isCustomSite: boolean,
+  globalOverride: string | undefined,
+  defaultPath: string,
+): string {
+  if (perAccountPath) return new URL(perAccountPath, base).toString();
+  if (isCustomSite) return new URL(defaultPath, base).toString();
+  return globalOverride ?? new URL(defaultPath, base).toString();
+}
+
 function parseUnsbox(raw: string | undefined): number[] | undefined {
   if (!raw) return undefined;
   const parts = raw.split(",").map((s) => parseInt(s.trim(), 10));
@@ -672,7 +1166,7 @@ function parseUnsbox(raw: string | undefined): number[] | undefined {
 
 function truncate(s: string, n: number): string {
   if (s.length <= n) return s;
-  return s.slice(0, n) + `…[+${s.length - n} chars]`;
+  return s.slice(0, n) + `... [+${s.length - n} chars]`;
 }
 
 function sleep(ms: number): Promise<void> {

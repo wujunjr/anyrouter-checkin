@@ -6,19 +6,32 @@ compatibility_date = "2025-05-01"
 # ---------------------------------------------------------------------------
 # Cron Triggers
 # ---------------------------------------------------------------------------
-# Cloudflare Cron runs in UTC. We want 08:10 China time (UTC+8) => 00:10 UTC.
+# Cloudflare Cron runs in UTC. We want RANDOMISED check-in times inside two
+# Beijing (UTC+8) windows:
+#   - morning: 07:45-08:13
+#   - night:   22:13-22:25
+# so accounts never sign in at the same instant, and so neither account uses a
+# fixed daily time.
 #
-# We also fire a few retry attempts later in the morning in case the first
-# attempt fails (e.g. anyrouter.top temporarily 5xx). Each invocation checks
-# whether each account already succeeded today (stored in KV) and skips it
-# if so, so extra triggers are cheap.
+# Cron can only express fixed minutes, so we fire once per minute across the
+# whole window and let the Worker decide, per account, whether "now" has
+# reached that account's hash-derived target minute for today (see
+# src/index.ts assignTargetMinutes). Accounts already done in that same window
+# are skipped cheaply; a failed account retries on later minutes up to
+# MAX_DAILY_ROUNDS.
 #
-# 00:10 UTC = 08:10 Beijing  (primary)
-# 00:40 UTC = 08:40 Beijing  (retry 1)
-# 01:30 UTC = 09:30 Beijing  (retry 2)
+#   07:45-07:59 Beijing = 23:45-23:59 UTC (previous day)  ->  "45-59 23 * * *"
+#   08:00-08:13 Beijing = 00:00-00:13 UTC                 ->  "0-13 0 * * *"
+#   22:13-22:25 Beijing = 14:13-14:25 UTC                 ->  "13-25 14 * * *"
+#
+# Final triggers at 08:14 Beijing (00:14 UTC) and 22:26 Beijing (14:26 UTC)
+# send consolidated Feishu summaries; they make no new check-in request, so all
+# real traffic stays inside the configured windows.
+#
+# 5 cron expressions total - within Cloudflare's free account limit.
 # ---------------------------------------------------------------------------
 [triggers]
-crons = ["10 0 * * *", "40 0 * * *", "30 1 * * *"]
+crons = ["45-59 23 * * *", "0-13 0 * * *", "14 0 * * *", "13-25 14 * * *", "26 14 * * *"]
 
 # ---------------------------------------------------------------------------
 # Observability — keep Workers logs for debugging.

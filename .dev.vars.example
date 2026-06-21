@@ -1,7 +1,7 @@
 # Local dev secrets — used by `wrangler dev`. NEVER COMMIT.
 # Copy this file to `.dev.vars` (which is gitignored) and fill in real values.
 
-ACCOUNTS='[{"name":"alice","cookie":"session=PUT_REAL_COOKIE_HERE"},{"name":"bob","cookie":"session=PUT_REAL_COOKIE_HERE"}]'
+ACCOUNTS='[{"name":"alice","userId":"172222","cookie":"session=PUT_REAL_COOKIE_HERE","username":"alice@example.com","password":"PUT_LOGIN_PASSWORD_HERE"},{"name":"bob","userId":"171765","cookie":"session=PUT_REAL_COOKIE_HERE","accessToken":"PUT_EXISTING_ACCESS_TOKEN_HERE"}]'
 FEISHU_WEBHOOK_URL="https://open.feishu.cn/open-apis/bot/v2/hook/xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
 FEISHU_WEBHOOK_SECRET=""
 MANUAL_TRIGGER_KEY="change-me-to-a-long-random-string"

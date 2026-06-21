@@ -53,12 +53,41 @@ export interface Env {
  *            cookie. Find it in DevTools → Network → any /api/* request
  *            → Request Headers → new-api-user.
  *   userAgent (optional) — override the default User-Agent if needed.
+ *   username/password (optional) — if set, the Worker can log in again when
+ *            the session/access token is no longer valid. This is the only
+ *            way to recover automatically after the 30-day session expires.
  */
 export interface Account {
   name: string;
   cookie: string;
   userId: string;
   userAgent?: string;
+  /** Base URL of the New-API/One-API site, e.g. "https://muyuan.do/".
+   *  Defaults to ANYROUTER_URL when omitted (back-compat for anyrouter accounts). */
+  baseUrl?: string;
+  /** Override the sign-in API path (default "/api/user/sign_in"). */
+  signInPath?: string;
+  /** Override the user-info API path (default "/api/user/self"). */
+  selfPath?: string;
+  /** HTTP method for the sign-in/check-in call (default "POST"). Some New-API
+   *  sites expose check-in as a GET. */
+  signInMethod?: "GET" | "POST";
+  /** Optional New-API "system access token" (系统访问令牌). When set, every API
+   *  call is sent with `Authorization: Bearer <token>` (alongside the existing
+   *  `new-api-user` header), so authentication no longer depends on the
+   *  short-lived web session cookie. Use this for sites whose session expires
+   *  fast (e.g. 1-2 days). Generate it in the site's
+   *  个人设置 → 安全设置 → 系统访问令牌. */
+  accessToken?: string;
+  /** Login username/email for automatic session recovery. */
+  username?: string;
+  /** Login password for automatic session recovery. Store only in ACCOUNTS secret. */
+  password?: string;
+  /** Override the login API path (default "/api/user/login"). */
+  loginPath?: string;
+  /** When credentials are present, generate/cache a system access token after login.
+   *  Defaults to true. Set false if you do not want the Worker to rotate that token. */
+  autoAccessToken?: boolean;
 }
 
 /**
@@ -83,6 +112,8 @@ export interface CheckinResult {
   skipped?: boolean;
   /** True if the server sent a refreshed cookie which we saved to KV. */
   cookieRenewed?: boolean;
+  /** True if the Worker generated/refreshed a cached system access token. */
+  accessTokenRenewed?: boolean;
   /** Days until the current cookie expires (decoded from session payload). */
   cookieDaysLeft?: number;
   /** True if cookieDaysLeft <= COOKIE_WARN_DAYS — surface in notifications. */
@@ -91,4 +122,9 @@ export interface CheckinResult {
   balance?: string;
   /** Reward delta from the sign-in API, if reported (e.g. "+$25"). */
   reward?: string;
+  /** Beijing-time "HH:MM" at which this attempt ran (set when persisted to KV). */
+  atLocal?: string;
+  /** How many attempt-rounds this account has used today (1-based). Used to
+   *  cap retries per day so we don't hammer the site on persistent failures. */
+  roundsToday?: number;
 }

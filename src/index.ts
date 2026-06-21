@@ -5,25 +5,95 @@ import type { Account, CheckinResult, Env } from "./types";
 /**
  * Cloudflare Worker entrypoint.
  *
- *   scheduled() — fired by cron triggers in wrangler.toml. Runs check-in for
- *                 every account in parallel; sends one Feishu summary message.
+ *   scheduled() — fired by cron triggers in wrangler.toml.
  *
- *   fetch()     — exposes a tiny HTTP surface:
- *                   GET  /            health probe ("ok")
- *                   GET  /trigger     manually run a check-in batch
- *                                     (requires ?key=<MANUAL_TRIGGER_KEY>)
- *                   GET  /status      summary of today's KV state
- *                 Routes other than these return 404.
+ *     The check-in time is RANDOMISED per account per day and per schedule
+ *     window so that accounts (and the same account on consecutive days) do
+ *     not hit anyrouter at an identical, fingerprintable instant. Each account
+ *     is assigned a target minute inside the morning or night Beijing window,
+ *     derived from a hash of (date + window + account name) so that:
+ *       - it differs from day to day,
+ *       - the two accounts almost never collide — and an explicit dedup step
+ *         guarantees they never share the same minute,
+ *       - every cron fire during the same window agrees on the same target.
+ *
+ *     Cron fires once per minute across each window. On each
+ *     fire we attempt only accounts whose target minute has arrived and that
+ *     have not yet succeeded in that window (state in KV). A failed attempt is
+ *     retried on later minutes, capped at MAX_DAILY_ROUNDS rounds/window to avoid
+ *     hammering the site when a cookie has expired. Window fires send NO
+ *     notification (so we don't spam one message per minute).
+ *
+ *     Final crons after each window read the stored results from KV and send
+ *     one consolidated Feishu summary for that window.
+ *
+ *   fetch() — tiny HTTP surface:
+ *       GET /          health probe ("ok")
+ *       GET /trigger   manually run a check-in batch now (requires ?key=…)
+ *       GET /status    today's per-account target time + KV state (requires ?key=…)
  */
+
+// ---------------------------------------------------------------------------
+// Randomisation windows (Beijing time, expressed as minutes-of-day).
+// Keep these in sync with the cron entries in wrangler.toml.
+// ---------------------------------------------------------------------------
+interface ScheduleWindow {
+  id: "morning" | "night";
+  label: string;
+  startMin: number;
+  endMin: number;
+  finalizeCron: string;
+  windowCrons: string[];
+}
+
+const SCHEDULE_WINDOWS: ScheduleWindow[] = [
+  {
+    id: "morning",
+    label: "morning",
+    startMin: 7 * 60 + 45,
+    endMin: 8 * 60 + 13,
+    finalizeCron: "14 0 * * *",
+    windowCrons: ["45-59 23 * * *", "0-13 0 * * *"],
+  },
+  {
+    id: "night",
+    label: "night",
+    startMin: 22 * 60 + 13,
+    endMin: 22 * 60 + 25,
+    finalizeCron: "26 14 * * *",
+    windowCrons: ["13-25 14 * * *"],
+  },
+];
+
+/** Max failed attempt-rounds per account per schedule window. Each round is one
+ *  checkinOne() call (which itself retries up to 5x internally with backoff).
+ *  Keeps failure-path traffic in parity with the previous 3-cron design. */
+const MAX_DAILY_ROUNDS = 3;
+
+/** KV TTL — 36h covers timezone edges and ensures eventual cleanup. */
+const KV_TTL_SECONDS = 60 * 60 * 36;
+
 export default {
   async scheduled(
     event: ScheduledController,
     env: Env,
     ctx: ExecutionContext,
   ): Promise<void> {
-    const reason = `cron ${event.cron}`;
-    console.log(`Scheduled trigger: ${reason} at ${new Date(event.scheduledTime).toISOString()}`);
-    ctx.waitUntil(runBatch(env, "cron"));
+    const schedule = scheduleForCron(event.cron);
+    if (!schedule) {
+      console.error(`Unknown cron "${event.cron}" - no schedule window configured`);
+      return;
+    }
+    const fireTime = new Date(event.scheduledTime);
+    console.log(
+      `Scheduled trigger: cron "${event.cron}" mode=${schedule.mode} ` +
+        `window=${schedule.window.id} at ${fireTime.toISOString()}`,
+    );
+    ctx.waitUntil(
+      schedule.mode === "finalize"
+        ? finalizeAndNotify(env, schedule.window, fireTime)
+        : runWindow(env, schedule.window, fireTime),
+    );
   },
 
   async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
@@ -45,7 +115,7 @@ export default {
         return text("forbidden", 403);
       }
       // Run synchronously so the response includes the result.
-      const results = await runBatch(env, "manual");
+      const results = await runManual(env);
       return new Response(JSON.stringify(results, null, 2), {
         status: 200,
         headers: { "content-type": "application/json; charset=utf-8" },
@@ -69,22 +139,129 @@ export default {
 };
 
 // ---------------------------------------------------------------------------
-// Batch orchestration
+// Window fire — attempt accounts whose target minute has arrived. No notify.
 // ---------------------------------------------------------------------------
 
-async function runBatch(env: Env, trigger: "cron" | "manual"): Promise<CheckinResult[]> {
+async function runWindow(
+  env: Env,
+  schedule: ScheduleWindow,
+  fireTime: Date = new Date(),
+): Promise<void> {
+  const accounts = parseAccounts(env);
+  if (accounts.length === 0) {
+    console.error("No accounts configured — set ACCOUNTS secret");
+    return;
+  }
+
+  const day = todayKey(fireTime);
+  const targets = assignTargetMinutes(accounts, day, schedule);
+  const nowMin = nowMinuteBeijing(fireTime);
+
+  await Promise.allSettled(
+    accounts.map(async (acct) => {
+      const target = targets.get(acct.name) ?? schedule.startMin;
+      const prior = await readStoredResult(env, acct.name, day, schedule.id);
+
+      if (prior?.ok) {
+        console.log(
+          `[${acct.name}] already OK for ${schedule.id} @${prior.atLocal ?? "?"} — skip`,
+        );
+        return;
+      }
+      if (nowMin < target) {
+        console.log(
+          `[${acct.name}] waiting — now ${fmtMinute(nowMin)} < target ${fmtMinute(target)}`,
+        );
+        return;
+      }
+      if ((prior?.roundsToday ?? 0) >= MAX_DAILY_ROUNDS) {
+        console.log(
+          `[${acct.name}] gave up after ${prior?.roundsToday} round(s) today — skip until summary`,
+        );
+        return;
+      }
+
+      const result = await attemptAccount(acct, env, day, schedule.id, prior);
+      const line =
+        `[${acct.name}] ${schedule.id} ${result.ok ? "OK" : "FAIL"} ` +
+        `http=${result.httpStatus} bytes=${result.bodyBytes} ` +
+        `round=${result.roundsToday} attempts=${result.attempts} time=${result.durationMs}ms ` +
+        `target=${fmtMinute(target)} now=${fmtMinute(nowMin)} — ${result.status}`;
+      if (result.ok) {
+        console.log(line);
+      } else {
+        console.error(line);
+        if (result.excerpt) console.error(`[${acct.name}] body excerpt: ${result.excerpt}`);
+      }
+    }),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Finalize fire (08:14 Beijing) — read the day's results from KV, notify once.
+// Does NOT make any new check-in request, so all real traffic stays inside the
+// 07:45–08:13 window.
+// ---------------------------------------------------------------------------
+
+async function finalizeAndNotify(
+  env: Env,
+  schedule: ScheduleWindow,
+  fireTime: Date = new Date(),
+): Promise<void> {
+  const accounts = parseAccounts(env);
+  if (accounts.length === 0) {
+    console.error("No accounts configured — set ACCOUNTS secret");
+    return;
+  }
+
+  const day = todayKey(fireTime);
+  const results: CheckinResult[] = [];
+  for (const acct of accounts) {
+    const stored = await readStoredResult(env, acct.name, day, schedule.id);
+    results.push(
+      stored ?? {
+        account: acct.name,
+        ok: false,
+        status:
+          `${schedule.label} window did not run a check-in (cron may have been skipped; check Workers logs or /status)`,
+        httpStatus: 0,
+        bodyBytes: 0,
+        durationMs: 0,
+        attempts: 0,
+      },
+    );
+  }
+
+  for (const r of results) {
+    const line = `[${r.account}] FINAL ${schedule.id} ${r.ok ? "OK" : "FAIL"}${
+      r.atLocal ? " @" + r.atLocal : ""
+    } — ${r.status}`;
+    if (r.ok) console.log(line);
+    else console.error(line);
+  }
+
+  await notifyFeishu(env, results, "cron");
+}
+
+// ---------------------------------------------------------------------------
+// Manual /trigger — attempt every account now, ignoring target time and the
+// success gate. Persists results and notifies immediately. For debugging.
+// ---------------------------------------------------------------------------
+
+async function runManual(env: Env): Promise<CheckinResult[]> {
   const accounts = parseAccounts(env);
   if (accounts.length === 0) {
     console.error("No accounts configured — set ACCOUNTS secret");
     return [];
   }
 
-  const today = todayKey();
-
-  // Run all accounts in parallel. Promise.allSettled so one failure doesn't
-  // hide other accounts' results.
-  const tasks = accounts.map((acct) => runOne(acct, env, today, trigger));
-  const settled = await Promise.allSettled(tasks);
+  const nowMin = nowMinuteBeijing();
+  const activeSchedule = scheduleForMinute(nowMin);
+  const resultBucket = activeSchedule?.id ?? "manual";
+  const day = todayKey();
+  const settled = await Promise.allSettled(
+    accounts.map((a) => attemptAccount(a, env, day, resultBucket, null)),
+  );
 
   const results: CheckinResult[] = settled.map((s, i) => {
     if (s.status === "fulfilled") return s.value;
@@ -99,66 +276,34 @@ async function runBatch(env: Env, trigger: "cron" | "manual"): Promise<CheckinRe
     };
   });
 
-  // Log structured summary (no cookies, no PII beyond account label).
-  for (const r of results) {
-    const line =
-      `[${r.account}] ` +
-      (r.skipped
-        ? `SKIPPED (already ok today)`
-        : `${r.ok ? "OK" : "FAIL"} http=${r.httpStatus} bytes=${r.bodyBytes} ` +
-          `attempts=${r.attempts} time=${r.durationMs}ms — ${r.status}`);
-    if (r.ok || r.skipped) {
-      console.log(line);
-    } else {
-      console.error(line);
-      if (r.excerpt) console.error(`[${r.account}] body excerpt: ${r.excerpt}`);
-    }
-  }
-
-  // Notify. Only suppress notification when every account was a skip
-  // (i.e. retry cron found nothing to do).
-  const allSkipped = results.every((r) => r.skipped);
-  if (!allSkipped) {
-    await notifyFeishu(env, results, trigger);
-  } else {
-    console.log("All accounts already succeeded today — no notification sent.");
-  }
-
+  await notifyFeishu(env, results, "manual");
   return results;
 }
 
-async function runOne(
+// ---------------------------------------------------------------------------
+// One check-in attempt + KV persistence
+// ---------------------------------------------------------------------------
+
+async function attemptAccount(
   account: Account,
   env: Env,
-  today: string,
-  trigger: "cron" | "manual",
+  day: string,
+  resultBucket: string,
+  prior: CheckinResult | null,
 ): Promise<CheckinResult> {
-  // Skip if KV says we already succeeded today — but only for cron triggers.
-  // Manual triggers always re-run (useful for debugging).
-  if (trigger === "cron") {
-    const already = await env.CHECKIN_KV.get(kvKey(account.name, today));
-    if (already) {
-      return {
-        account: account.name,
-        ok: true,
-        status: `Already succeeded today at ${already}`,
-        httpStatus: 0,
-        bodyBytes: 0,
-        durationMs: 0,
-        attempts: 0,
-        skipped: true,
-      };
-    }
-  }
-
   const result = await checkinOne(account, env);
+  result.atLocal = fmtMinute(nowMinuteBeijing());
+  result.roundsToday = (prior?.roundsToday ?? 0) + 1;
 
-  if (result.ok) {
-    // 36h TTL — covers timezone weirdness and ensures eventual cleanup.
+  try {
     await env.CHECKIN_KV.put(
-      kvKey(account.name, today),
-      new Date().toISOString(),
-      { expirationTtl: 60 * 60 * 36 },
+      kvResultKey(account.name, day, resultBucket),
+      JSON.stringify(result),
+      { expirationTtl: KV_TTL_SECONDS },
+    );
+  } catch (err) {
+    console.error(
+      `KV put failed for ${account.name}: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
 
@@ -166,7 +311,93 @@ async function runOne(
 }
 
 // ---------------------------------------------------------------------------
-// Helpers
+// Scheduling helpers
+// ---------------------------------------------------------------------------
+
+function scheduleForCron(
+  cron: string,
+): { mode: "window" | "finalize"; window: ScheduleWindow } | null {
+  for (const schedule of SCHEDULE_WINDOWS) {
+    if (schedule.finalizeCron === cron) {
+      return { mode: "finalize", window: schedule };
+    }
+    if (schedule.windowCrons.includes(cron)) {
+      return { mode: "window", window: schedule };
+    }
+  }
+  return null;
+}
+
+function scheduleForMinute(minute: number): ScheduleWindow | undefined {
+  return SCHEDULE_WINDOWS.find(
+    (schedule) => minute >= schedule.startMin && minute <= schedule.endMin,
+  );
+}
+
+/** FNV-1a 32-bit hash → unsigned int. Deterministic, fast, sync. */
+function hash32(s: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+/** Minutes-of-day in Beijing time (UTC+8) for the given instant. */
+function nowMinuteBeijing(d: Date = new Date()): number {
+  const shifted = new Date(d.getTime() + 8 * 60 * 60 * 1000);
+  return shifted.getUTCHours() * 60 + shifted.getUTCMinutes();
+}
+
+/** Format minutes-of-day as "HH:MM". */
+function fmtMinute(min: number): string {
+  const h = Math.floor(min / 60);
+  const m = min % 60;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+}
+
+/**
+ * Deterministically assign each account a target minute inside the window,
+ * unique across accounts.
+ *
+ *   - Same (day, name) → same minute, so every fire during the day agrees.
+ *   - Different day or account → different hash → (almost always) different
+ *     minute. Collisions are nudged forward to the next free slot, so two
+ *     accounts NEVER share a minute.
+ *   - Sorted by name first, so dedup is deterministic regardless of the order
+ *     accounts appear in the ACCOUNTS secret.
+ */
+function assignTargetMinutes(
+  accounts: Account[],
+  day: string,
+  schedule: ScheduleWindow,
+): Map<string, number> {
+  const slots = schedule.endMin - schedule.startMin + 1;
+  const used = new Set<number>();
+  const out = new Map<string, number>();
+
+  const ordered = [...accounts].sort((a, b) =>
+    a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+  );
+
+  for (const acct of ordered) {
+    let offset = hash32(`${day}:${schedule.id}:${acct.name}`) % slots;
+    let guard = 0;
+    while (used.has(schedule.startMin + offset) && guard < slots) {
+      offset = (offset + 1) % slots;
+      guard++;
+    }
+    const minute = schedule.startMin + offset;
+    used.add(minute);
+    out.set(acct.name, minute);
+  }
+
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Account parsing & KV helpers
 // ---------------------------------------------------------------------------
 
 function parseAccounts(env: Env): Account[] {
@@ -205,35 +436,95 @@ function parseAccounts(env: Env): Account[] {
       cookie: obj.cookie,
       userId: String(obj.userId),
       userAgent: typeof obj.userAgent === "string" ? obj.userAgent : undefined,
+      baseUrl: typeof obj.baseUrl === "string" ? obj.baseUrl : undefined,
+      signInPath: typeof obj.signInPath === "string" ? obj.signInPath : undefined,
+      selfPath: typeof obj.selfPath === "string" ? obj.selfPath : undefined,
+      signInMethod:
+        obj.signInMethod === "GET" || obj.signInMethod === "POST"
+          ? obj.signInMethod
+          : undefined,
+      accessToken: typeof obj.accessToken === "string" ? obj.accessToken : undefined,
+      username: typeof obj.username === "string" ? obj.username : undefined,
+      password: typeof obj.password === "string" ? obj.password : undefined,
+      loginPath: typeof obj.loginPath === "string" ? obj.loginPath : undefined,
+      autoAccessToken:
+        typeof obj.autoAccessToken === "boolean" ? obj.autoAccessToken : undefined,
     });
   }
   return out;
 }
 
-/** YYYY-MM-DD in Asia/Shanghai (UTC+8). */
-function todayKey(): string {
-  const now = new Date();
-  // Convert to UTC+8 by adding 8h to the UTC components.
-  const shifted = new Date(now.getTime() + 8 * 60 * 60 * 1000);
+/** YYYY-MM-DD in Asia/Shanghai (UTC+8). Stable for both configured windows
+ *  because neither window crosses a Beijing midnight. */
+function todayKey(instant: Date = new Date()): string {
+  const shifted = new Date(instant.getTime() + 8 * 60 * 60 * 1000);
   const y = shifted.getUTCFullYear();
   const m = String(shifted.getUTCMonth() + 1).padStart(2, "0");
   const d = String(shifted.getUTCDate()).padStart(2, "0");
   return `${y}-${m}-${d}`;
 }
 
-function kvKey(name: string, day: string): string {
-  return `success:${name}:${day}`;
+function kvResultKey(name: string, day: string, resultBucket: string): string {
+  return `result:${resultBucket}:${name}:${day}`;
+}
+
+function legacyKvResultKey(name: string, day: string): string {
+  return `result:${name}:${day}`;
+}
+
+async function readStoredResult(
+  env: Env,
+  name: string,
+  day: string,
+  resultBucket: string,
+): Promise<CheckinResult | null> {
+  let raw = await env.CHECKIN_KV.get(kvResultKey(name, day, resultBucket));
+  if (!raw && resultBucket === "morning") {
+    raw = await env.CHECKIN_KV.get(legacyKvResultKey(name, day));
+  }
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as CheckinResult;
+  } catch {
+    return null;
+  }
 }
 
 async function getTodayStatus(env: Env): Promise<Record<string, unknown>> {
   const day = todayKey();
   const accounts = parseAccounts(env);
-  const out: Record<string, string | null> = {};
-  for (const a of accounts) {
-    out[a.name] = await env.CHECKIN_KV.get(kvKey(a.name, day));
+  const windows: Record<string, unknown> = {};
+
+  for (const schedule of SCHEDULE_WINDOWS) {
+    const targets = assignTargetMinutes(accounts, day, schedule);
+    const out: Record<string, unknown> = {};
+    for (const a of accounts) {
+      const stored = await readStoredResult(env, a.name, day, schedule.id);
+      out[a.name] = {
+        targetTime: fmtMinute(targets.get(a.name) ?? schedule.startMin),
+        ok: stored?.ok ?? false,
+        at: stored?.atLocal ?? null,
+        roundsToday: stored?.roundsToday ?? 0,
+        status: stored?.status ?? "pending",
+      };
+    }
+    windows[schedule.id] = {
+      window: `${fmtMinute(schedule.startMin)}-${fmtMinute(schedule.endMin)}`,
+      finalizeTime: fmtMinute(schedule.endMin + 1),
+      accounts: out,
+    };
   }
-  return { day, accounts: out };
+
+  return {
+    day,
+    nowBeijing: fmtMinute(nowMinuteBeijing()),
+    windows,
+  };
 }
+
+// ---------------------------------------------------------------------------
+// Misc helpers
+// ---------------------------------------------------------------------------
 
 /** Constant-time string compare to thwart timing attacks on MANUAL_TRIGGER_KEY. */
 function safeEqual(a: string, b: string): boolean {

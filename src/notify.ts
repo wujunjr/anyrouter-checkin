@@ -100,11 +100,13 @@ function buildFlowPayload(
     const extras: string[] = [];
     if (r.balance) extras.push(`balance ${r.balance}`);
     if (r.cookieRenewed) extras.push("cookie renewed");
+    if (r.accessTokenRenewed) extras.push("access token renewed");
     if (typeof r.cookieDaysLeft === "number") {
       extras.push(`${r.cookieDaysLeft}d left`);
     }
     const suffix = extras.length ? ` [${extras.join(", ")}]` : "";
-    return `[${r.account}] ${tag} — ${detail}${suffix}`;
+    const timeBit = r.ok && r.atLocal ? ` @${r.atLocal}` : "";
+    return `[${r.account}] ${tag}${timeBit} — ${detail}${suffix}`;
   });
 
   // If any cookie is expiring soon, add a loud reminder line at the top.
@@ -130,6 +132,7 @@ function buildFlowPayload(
     attempts: r.attempts,
     durationMs: r.durationMs,
     cookieRenewed: r.cookieRenewed ?? false,
+    accessTokenRenewed: r.accessTokenRenewed ?? false,
     cookieDaysLeft: r.cookieDaysLeft ?? null,
     cookieExpiringSoon: r.cookieExpiringSoon ?? false,
     balance: r.balance ?? null,
@@ -223,6 +226,7 @@ function buildCard(
     const emoji = r.skipped ? "⏭️" : r.ok ? "✅" : "❌";
     const cookieBits: string[] = [];
     if (r.cookieRenewed) cookieBits.push("🔄 cookie renewed");
+    if (r.accessTokenRenewed) cookieBits.push("access token renewed");
     if (typeof r.cookieDaysLeft === "number") {
       cookieBits.push(
         r.cookieExpiringSoon
@@ -232,8 +236,9 @@ function buildCard(
     }
     const cookieLine = cookieBits.length ? cookieBits.join(" · ") : "";
 
+    const timeBit = r.ok && r.atLocal ? ` · 🕗 ${escapeMd(r.atLocal)}` : "";
     const lines = [
-      `${emoji} **${escapeMd(r.account)}** — ${escapeMd(r.status)}`,
+      `${emoji} **${escapeMd(r.account)}**${timeBit} — ${escapeMd(r.status)}`,
       `HTTP ${r.httpStatus} · ${r.bodyBytes}B · ${r.attempts} attempt(s) · ${r.durationMs}ms`,
     ];
     if (cookieLine) lines.push(cookieLine);

@@ -1,24 +1,32 @@
-name: Deploy to Cloudflare Workers
+name: Deploy Worker
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: deploy-worker
+  cancel-in-progress: true
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
+    timeout-minutes: 10
 
-      - uses: actions/setup-node@v4
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
         with:
           node-version: "20"
-          cache: "npm"
+          cache: npm
 
       - name: Install dependencies
         run: npm ci
@@ -26,12 +34,9 @@ jobs:
       - name: Type check
         run: npm run typecheck
 
-      - name: Deploy
+      - name: Deploy to Cloudflare Workers
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          # Secrets (ACCOUNTS, FEISHU_*, MANUAL_TRIGGER_KEY) are managed
-          # via `wrangler secret put` directly against Cloudflare — they are
-          # NOT injected by this workflow on purpose, so that rotating a
-          # cookie doesn't require a code push.
+          command: deploy
