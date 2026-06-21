@@ -3,8 +3,14 @@
  *
  * Secrets (set via `wrangler secret put NAME`):
  *   ACCOUNTS              — JSON array of {name, cookie} objects (required)
- *   FEISHU_WEBHOOK_URL    — Feishu custom-bot incoming webhook URL
- *   FEISHU_WEBHOOK_SECRET — Feishu signing secret (optional)
+ *   FEISHU_WEBHOOK_URL    — Feishu webhook URL. Three flavors are auto-
+ *                           detected from the URL (see src/notify.ts):
+ *                             • Custom Bot  — open.feishu.cn/open-apis/bot/v2/hook/<id>
+ *                             • 飞书流程     — www.feishu.cn/flow/api/trigger-webhook/<id>
+ *                             • 多维表格工作流 — <tenant>.feishu.cn/base/workflow/webhook/event/<id>
+ *                           The 多维表格 flavor is the recommended replacement
+ *                           for the deprecated 飞书机器人助手.
+ *   FEISHU_WEBHOOK_SECRET — Feishu bot signing secret (optional; bot flavor only)
  *   MANUAL_TRIGGER_KEY    — random string required to hit /trigger
  *
  * Plain vars (in wrangler.toml [vars]):

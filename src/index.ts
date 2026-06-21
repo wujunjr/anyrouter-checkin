@@ -114,8 +114,12 @@ export default {
       if (!key || !safeEqual(key, env.MANUAL_TRIGGER_KEY)) {
         return text("forbidden", 403);
       }
+      // Pass the caller's IP through so the 多维表格 webhook can record it as
+      // the trigger source. Cron-driven notifications have no client IP and
+      // leave the field empty.
+      const sourceIp = request.headers.get("CF-Connecting-IP") ?? "";
       // Run synchronously so the response includes the result.
-      const results = await runManual(env);
+      const results = await runManual(env, sourceIp);
       return new Response(JSON.stringify(results, null, 2), {
         status: 200,
         headers: { "content-type": "application/json; charset=utf-8" },
@@ -248,7 +252,7 @@ async function finalizeAndNotify(
 // success gate. Persists results and notifies immediately. For debugging.
 // ---------------------------------------------------------------------------
 
-async function runManual(env: Env): Promise<CheckinResult[]> {
+async function runManual(env: Env, sourceIp = ""): Promise<CheckinResult[]> {
   const accounts = parseAccounts(env);
   if (accounts.length === 0) {
     console.error("No accounts configured — set ACCOUNTS secret");
@@ -276,7 +280,7 @@ async function runManual(env: Env): Promise<CheckinResult[]> {
     };
   });
 
-  await notifyFeishu(env, results, "manual");
+  await notifyFeishu(env, results, "manual", sourceIp);
   return results;
 }
 

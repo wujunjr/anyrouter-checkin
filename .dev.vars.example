@@ -2,6 +2,10 @@
 # Copy this file to `.dev.vars` (which is gitignored) and fill in real values.
 
 ACCOUNTS='[{"name":"alice","userId":"172222","cookie":"session=PUT_REAL_COOKIE_HERE","username":"alice@example.com","password":"PUT_LOGIN_PASSWORD_HERE"},{"name":"bob","userId":"171765","cookie":"session=PUT_REAL_COOKIE_HERE","accessToken":"PUT_EXISTING_ACCESS_TOKEN_HERE"}]'
+# Feishu webhook URL — flavor auto-detected from the URL. Pick one:
+#   • 群机器人 (推荐，免费): https://open.feishu.cn/open-apis/bot/v2/hook/<uuid>
+#   • 飞书流程:             https://www.feishu.cn/flow/api/trigger-webhook/<id>
+#   • 多维表格工作流:         https://<tenant>.feishu.cn/base/workflow/webhook/event/<id>
 FEISHU_WEBHOOK_URL="https://open.feishu.cn/open-apis/bot/v2/hook/xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
 FEISHU_WEBHOOK_SECRET=""
 MANUAL_TRIGGER_KEY="change-me-to-a-long-random-string"

@@ -55,8 +55,13 @@ id = "c259937612924240985a4936ab447e23"
 # Secrets (DO NOT put real values here — set via `wrangler secret put`):
 #
 #   ACCOUNTS              JSON array, see README. The only required secret.
-#   FEISHU_WEBHOOK_URL    Feishu custom bot incoming webhook URL.
-#   FEISHU_WEBHOOK_SECRET Feishu bot signing secret (optional but recommended).
+#   FEISHU_WEBHOOK_URL    Feishu webhook URL. Auto-detected flavor from the URL:
+#                            • 群机器人 (推荐，免费) — open.feishu.cn/open-apis/bot/v2/hook/<id>
+#                            • 飞书流程              — www.feishu.cn/flow/api/trigger-webhook/<id>
+#                            • 多维表格工作流          — <tenant>.feishu.cn/base/workflow/webhook/event/<id>
+#                          群机器人 (Custom Bot) 是 飞书机器人助手 下线后的推荐替代
+#                          (飞书机器人助手 2026-06-30 下线；多维表格工作流需付费)。
+#   FEISHU_WEBHOOK_SECRET Feishu bot signing secret (optional; bot flavor only).
 #   MANUAL_TRIGGER_KEY    Random string; required to hit /trigger from browser.
 # ---------------------------------------------------------------------------
 

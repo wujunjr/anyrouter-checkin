@@ -3,7 +3,7 @@ import type { CheckinResult, Env } from "./types";
 /**
  * Feishu notification.
  *
- * Supports two webhook flavors, auto-detected from the URL:
+ * Supports three webhook flavors, auto-detected from the URL:
  *
  *   1. Custom Bot — `https://open.feishu.cn/open-apis/bot/v2/hook/<uuid>`
  *      Sends a rich interactive card. Supports HMAC-SHA256 signing via
@@ -18,12 +18,22 @@ import type { CheckinResult, Env } from "./types";
  *      Flow can pick whichever it was configured for. Signing is not
  *      applicable for Flow webhooks.
  *
+ *   3. 多维表格工作流 / Base Workflow —
+ *      `https://<tenant>.feishu.cn/base/workflow/webhook/event/<id>`
+ *      Sends a minimal flat JSON `{ content, ip }`. `content` carries the
+ *      full plain-text message (title + per-account lines + trigger footer);
+ *      `ip` carries the source IP of the trigger when available (manual
+ *      /trigger passes CF-Connecting-IP; cron passes an empty string since a
+ *      scheduled event has no client IP). This is the recommended replacement
+ *      for the now-deprecated 飞书机器人助手.
+ *
  * If FEISHU_WEBHOOK_URL is unset, no notification is sent.
  */
 export async function notifyFeishu(
   env: Env,
   results: CheckinResult[],
   trigger: "cron" | "manual",
+  sourceIp = "",
 ): Promise<void> {
   const url = env.FEISHU_WEBHOOK_URL;
   if (!url) {
@@ -35,7 +45,9 @@ export async function notifyFeishu(
   const payload =
     flavor === "flow"
       ? buildFlowPayload(results, trigger)
-      : await buildBotPayload(env, results, trigger);
+      : flavor === "base"
+        ? buildBasePayload(results, trigger, sourceIp)
+        : await buildBotPayload(env, results, trigger);
 
   try {
     const resp = await fetch(url, {
@@ -48,14 +60,16 @@ export async function notifyFeishu(
       console.error(`Feishu webhook (${flavor}) failed: HTTP ${resp.status} — ${text}`);
       return;
     }
-    // Flow returns its own success shape; Custom Bot returns {"code":0,...}.
+    // Flow/Base webhooks return their own success shape; Custom Bot returns
+    // {"code":0,...}. Treat a JSON `code` that is non-zero as a logical error
+    // for any flavor that reports one.
     try {
       const json = JSON.parse(text) as { code?: number; msg?: string };
-      if (flavor === "bot" && json.code !== undefined && json.code !== 0) {
-        console.error(`Feishu Custom Bot logical error: ${text}`);
+      if (json.code !== undefined && json.code !== 0) {
+        console.error(`Feishu webhook (${flavor}) logical error: ${text}`);
       }
     } catch {
-      /* non-JSON response from Flow is normal */
+      /* non-JSON response from Flow/Base is normal */
     }
     console.log(`Feishu webhook (${flavor}) delivered: HTTP ${resp.status}`);
   } catch (err) {
@@ -65,7 +79,8 @@ export async function notifyFeishu(
   }
 }
 
-function detectFlavor(url: string): "bot" | "flow" {
+function detectFlavor(url: string): "bot" | "flow" | "base" {
+  if (url.includes("/base/workflow/webhook/event/")) return "base";
   if (url.includes("/flow/api/trigger-webhook/")) return "flow";
   return "bot";
 }
@@ -159,6 +174,28 @@ function buildFlowPayload(
     trigger,
     timestamp: new Date().toISOString(),
   };
+}
+
+// ---------------------------------------------------------------------------
+// 多维表格工作流 (Base Workflow) payload — a minimal `{ content, ip }` object.
+// `content` is the full plain-text message (title + per-account lines + a
+// trigger/timestamp footer) so the Base workflow can forward it as a single
+// plain message. `ip` is the source IP of the trigger when available.
+// ---------------------------------------------------------------------------
+
+function buildBasePayload(
+  results: CheckinResult[],
+  trigger: "cron" | "manual",
+  sourceIp: string,
+): Record<string, unknown> {
+  // Reuse the Flow payload's title/message construction so the per-account
+  // summary (and the cookie-expiring warning) stays identical across flavors.
+  const flow = buildFlowPayload(results, trigger);
+  const title = String(flow.title ?? "");
+  const message = String(flow.message ?? "");
+  const stamp = `Trigger: ${trigger} · ${new Date().toISOString()}`;
+  const content = [title, message, stamp].filter(Boolean).join("\n\n");
+  return { content, ip: sourceIp };
 }
 
 // ---------------------------------------------------------------------------
