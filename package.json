@@ -1,7 +1,7 @@
 {
   "name": "anyrouter-checkin",
   "version": "1.0.0",
-  "description": "Daily auto check-in for anyrouter.top using Cloudflare Workers + Cron Triggers. Multi-account, Feishu notifications.",
+  "description": "Daily auto check-in for anyrouter.top using Cloudflare Workers + Cron Triggers. Multi-account, ServerChan notifications.",
   "private": true,
   "main": "src/index.ts",
   "scripts": {

@@ -1,5 +1,5 @@
 import { checkinOne } from "./checkin";
-import { notifyFeishu } from "./notify";
+import { notify } from "./notify";
 import type { Account, CheckinResult, Env } from "./types";
 
 /**
@@ -25,7 +25,7 @@ import type { Account, CheckinResult, Env } from "./types";
  *     notification (so we don't spam one message per minute).
  *
  *     Final crons after each window read the stored results from KV and send
- *     one consolidated Feishu summary for that window.
+ *     one consolidated ServerChan summary for that window.
  *
  *   fetch() — tiny HTTP surface:
  *       GET /          health probe ("ok")
@@ -52,7 +52,7 @@ const SCHEDULE_WINDOWS: ScheduleWindow[] = [
     label: "morning",
     startMin: 7 * 60 + 45,
     endMin: 8 * 60 + 13,
-    finalizeCron: "14 0 * * *",
+    finalizeCron: "23 0 * * *",
     windowCrons: ["45-59 23 * * *", "0-13 0 * * *"],
   },
   {
@@ -114,12 +114,8 @@ export default {
       if (!key || !safeEqual(key, env.MANUAL_TRIGGER_KEY)) {
         return text("forbidden", 403);
       }
-      // Pass the caller's IP through so the 多维表格 webhook can record it as
-      // the trigger source. Cron-driven notifications have no client IP and
-      // leave the field empty.
-      const sourceIp = request.headers.get("CF-Connecting-IP") ?? "";
       // Run synchronously so the response includes the result.
-      const results = await runManual(env, sourceIp);
+      const results = await runManual(env);
       return new Response(JSON.stringify(results, null, 2), {
         status: 200,
         headers: { "content-type": "application/json; charset=utf-8" },
@@ -202,7 +198,7 @@ async function runWindow(
 }
 
 // ---------------------------------------------------------------------------
-// Finalize fire (08:14 Beijing) — read the day's results from KV, notify once.
+// Finalize fire — read the window's results from KV, notify once.
 // Does NOT make any new check-in request, so all real traffic stays inside the
 // 07:45–08:13 window.
 // ---------------------------------------------------------------------------
@@ -244,7 +240,7 @@ async function finalizeAndNotify(
     else console.error(line);
   }
 
-  await notifyFeishu(env, results, "cron");
+  await notify(env, results, "cron", { bucket: schedule.id, day });
 }
 
 // ---------------------------------------------------------------------------
@@ -252,7 +248,7 @@ async function finalizeAndNotify(
 // success gate. Persists results and notifies immediately. For debugging.
 // ---------------------------------------------------------------------------
 
-async function runManual(env: Env, sourceIp = ""): Promise<CheckinResult[]> {
+async function runManual(env: Env): Promise<CheckinResult[]> {
   const accounts = parseAccounts(env);
   if (accounts.length === 0) {
     console.error("No accounts configured — set ACCOUNTS secret");
@@ -280,7 +276,7 @@ async function runManual(env: Env, sourceIp = ""): Promise<CheckinResult[]> {
     };
   });
 
-  await notifyFeishu(env, results, "manual", sourceIp);
+  await notify(env, results, "manual");
   return results;
 }
 

@@ -1,6 +1,6 @@
 # AutoSignOn
 
-Cloudflare Workers 定时给 Anyrouter / New-API 站点签到，并发送飞书通知。
+Cloudflare Workers 定时给 Anyrouter / New-API 站点签到，并发送通知。
 
 ## 现在要做什么
 
@@ -15,7 +15,9 @@ Cloudflare Workers 定时给 Anyrouter / New-API 站点签到，并发送飞书�
    - 两个 Anyrouter 账号建议补上 `username` / `password`，以后 session 或 token 失效时 Worker 会自动登录并缓存新的系统访问令牌。
    - 已经过期的账号也可以直接填一个新的 `accessToken`。
 
-3. 之后只要 push 到 GitHub 的 `main` 分支，就会自动 typecheck 并部署到 Cloudflare Workers。
+3. 通知只使用 Server酱 (`NOTIFY_WEBHOOK_URL`)，详见下文「通知配置」。
+
+4. 之后只要 push 到 GitHub 的 `main` 分支，就会自动 typecheck 并部署到 Cloudflare Workers。
 
 ## ACCOUNTS 格式
 
@@ -54,6 +56,39 @@ Cloudflare Workers 定时给 Anyrouter / New-API 站点签到，并发送飞书�
 ```powershell
 Get-Content accounts.json -Raw | npx wrangler secret put ACCOUNTS
 ```
+
+## 通知配置
+
+只配置一个通知通道：
+
+- `NOTIFY_WEBHOOK_URL`：Server酱 (sct.ftqq.com) 推送地址，手机 App 收通知。格式 `https://sctapi.ftqq.com/<SendKey>.send`，免费版 5 条/天。
+
+不配置则不发任何通知。
+
+### Server酱
+
+1. 打开 https://sct.ftqq.com/sendkey ，用微信 / GitHub 登录，获取 SendKey。
+2. 写入 Cloudflare Worker secret：
+
+```powershell
+"https://sctapi.ftqq.com/<你的SendKey>.send" | npx wrangler secret put NOTIFY_WEBHOOK_URL
+```
+
+3. 手机安装 Server酱 App，登录同一账号即可接收推送。
+
+vivo/iQOO 需要确认这些系统设置，否则推送可能被后台限制：
+
+- Server酱 App 通知权限：允许通知、锁屏通知、横幅或悬浮通知。
+- 电池设置：允许后台高耗电，不要设成智能省电。
+- 应用管理：允许自启动、关联启动、后台运行。
+- 如果仍然延迟，把 Server酱 加到最近任务锁定。
+
+### 手动触发 / 查看状态
+
+- 查看今天每个账号状态：`https://<worker-url>/status?key=<MANUAL_TRIGGER_KEY>`
+- 立刻手动重试一次：`https://<worker-url>/trigger?key=<MANUAL_TRIGGER_KEY>`
+
+`MANUAL_TRIGGER_KEY` 通过 `wrangler secret put MANUAL_TRIGGER_KEY` 设置。
 
 ## GitHub 自动部署
 

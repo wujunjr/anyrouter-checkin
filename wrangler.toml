@@ -24,14 +24,14 @@ compatibility_date = "2025-05-01"
 #   08:00-08:13 Beijing = 00:00-00:13 UTC                 ->  "0-13 0 * * *"
 #   22:13-22:25 Beijing = 14:13-14:25 UTC                 ->  "13-25 14 * * *"
 #
-# Final triggers at 08:14 Beijing (00:14 UTC) and 22:26 Beijing (14:26 UTC)
-# send consolidated Feishu summaries; they make no new check-in request, so all
+# Final triggers at 08:23 Beijing (00:23 UTC) and 22:26 Beijing (14:26 UTC)
+# send consolidated ServerChan summaries; they make no new check-in request, so all
 # real traffic stays inside the configured windows.
 #
 # 5 cron expressions total - within Cloudflare's free account limit.
 # ---------------------------------------------------------------------------
 [triggers]
-crons = ["45-59 23 * * *", "0-13 0 * * *", "14 0 * * *", "13-25 14 * * *", "26 14 * * *"]
+crons = ["45-59 23 * * *", "0-13 0 * * *", "23 0 * * *", "13-25 14 * * *", "26 14 * * *"]
 
 # ---------------------------------------------------------------------------
 # Observability — keep Workers logs for debugging.
@@ -55,13 +55,8 @@ id = "c259937612924240985a4936ab447e23"
 # Secrets (DO NOT put real values here — set via `wrangler secret put`):
 #
 #   ACCOUNTS              JSON array, see README. The only required secret.
-#   FEISHU_WEBHOOK_URL    Feishu webhook URL. Auto-detected flavor from the URL:
-#                            • 群机器人 (推荐，免费) — open.feishu.cn/open-apis/bot/v2/hook/<id>
-#                            • 飞书流程              — www.feishu.cn/flow/api/trigger-webhook/<id>
-#                            • 多维表格工作流          — <tenant>.feishu.cn/base/workflow/webhook/event/<id>
-#                          群机器人 (Custom Bot) 是 飞书机器人助手 下线后的推荐替代
-#                          (飞书机器人助手 2026-06-30 下线；多维表格工作流需付费)。
-#   FEISHU_WEBHOOK_SECRET Feishu bot signing secret (optional; bot flavor only).
+#   NOTIFY_WEBHOOK_URL    Server酱³ webhook URL. 手机 app 推送通知.
+#                         https://sctapi.ftqq.com/<SendKey>.send (免费, 5条/天).
 #   MANUAL_TRIGGER_KEY    Random string; required to hit /trigger from browser.
 # ---------------------------------------------------------------------------
 

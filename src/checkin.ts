@@ -44,12 +44,45 @@ export async function checkinOne(account: Account, env: Env): Promise<CheckinRes
 
   const renewed = await env.CHECKIN_KV.get(renewedCookieKey(account.name));
   const renewedAccessToken = await env.CHECKIN_KV.get(renewedAccessTokenKey(account.name));
-  let cookieHeader = renewed ?? account.cookie;
+
+  // For accounts with username/password the Worker can auto-recover, prefer a
+  // refreshed KV cookie (falling back to the bootstrap cookie from ACCOUNTS).
+  // For SSO-only accounts (e.g. Linux.do OAuth, no username/password) the
+  // Worker CANNOT auto-refresh credentials, so the bootstrap cookie in ACCOUNTS
+  // is the single source of truth — never use a possibly-stale KV copy. If the
+  // KV cookie is expired we also discard it so a freshly uploaded one takes
+  // effect on the next deploy.
+  const canAutoRecover = !!(account.username && account.password);
+
+  let cookieHeader: string;
+  if (canAutoRecover) {
+    cookieHeader = renewed ?? account.cookie;
+    if (renewed) {
+      const age = analyzeCookieAge(renewed);
+      if (age.daysLeft !== undefined && age.daysLeft <= 0) {
+        console.log(
+          `[${account.name}] KV-cached cookie expired (daysLeft=${age.daysLeft}); using bootstrap cookie from ACCOUNTS`,
+        );
+        cookieHeader = account.cookie;
+        await env.CHECKIN_KV.delete(renewedCookieKey(account.name));
+      }
+    }
+  } else {
+    cookieHeader = account.cookie;
+  }
+
+  // For SSO-only accounts prefer the accessToken from ACCOUNTS over any stale
+  // KV cache (the Worker cannot refresh it). For recoverable accounts the
+  // refreshed KV token wins.
+  const effectiveAccessToken = canAutoRecover
+    ? renewedAccessToken ?? account.accessToken
+    : account.accessToken ?? renewedAccessToken ?? undefined;
+
   let cookieRenewed = false;
   let accessTokenRenewed = false;
   let activeAccount: Account = {
     ...account,
-    accessToken: renewedAccessToken ?? account.accessToken,
+    accessToken: effectiveAccessToken,
   };
   let authRecoveryAttempted = false;
 
@@ -473,7 +506,9 @@ async function recoverAuthentication(
     return {
       ok: false,
       status:
-        "authentication expired; add username/password or a valid accessToken to this account in ACCOUNTS",
+        "authentication expired; this account has no username/password (SSO-only?) " +
+        "so it cannot auto-recover. Refresh cookie + accessToken in ACCOUNTS. " +
+        "If you have a system access token set, ensure it is still valid.",
       cookieHeader,
       cookieRenewed: false,
     };

@@ -3,14 +3,8 @@
  *
  * Secrets (set via `wrangler secret put NAME`):
  *   ACCOUNTS              — JSON array of {name, cookie} objects (required)
- *   FEISHU_WEBHOOK_URL    — Feishu webhook URL. Three flavors are auto-
- *                           detected from the URL (see src/notify.ts):
- *                             • Custom Bot  — open.feishu.cn/open-apis/bot/v2/hook/<id>
- *                             • 飞书流程     — www.feishu.cn/flow/api/trigger-webhook/<id>
- *                             • 多维表格工作流 — <tenant>.feishu.cn/base/workflow/webhook/event/<id>
- *                           The 多维表格 flavor is the recommended replacement
- *                           for the deprecated 飞书机器人助手.
- *   FEISHU_WEBHOOK_SECRET — Feishu bot signing secret (optional; bot flavor only)
+ *   NOTIFY_WEBHOOK_URL    — Server酱³ webhook URL. Phone push notification.
+ *                           https://sctapi.ftqq.com/<SendKey>.send (free, 2+ msg/day)
  *   MANUAL_TRIGGER_KEY    — random string required to hit /trigger
  *
  * Plain vars (in wrangler.toml [vars]):
@@ -19,14 +13,13 @@
  *   LOGGED_IN_MARKER_ALT  — comma-separated fallback markers
  *
  * KV namespace (bound as CHECKIN_KV):
- *   Stores `success:<account>:<YYYY-MM-DD>` markers so retry crons skip
- *   accounts that already succeeded today.
+ *   Stores per-account daily success markers to skip already-checked accounts
+ *   on retry crons.
  */
 export interface Env {
   // secrets
   ACCOUNTS: string;
-  FEISHU_WEBHOOK_URL?: string;
-  FEISHU_WEBHOOK_SECRET?: string;
+  NOTIFY_WEBHOOK_URL?: string;
   MANUAL_TRIGGER_KEY?: string;
 
   // vars
@@ -50,7 +43,7 @@ export interface Env {
  * One account configuration. Stored inside ACCOUNTS as JSON.
  *
  *   name   — short label used in logs and notifications (e.g. "alice").
- *            Avoid PII — this string appears in Feishu messages.
+ *            Avoid PII — this string appears in push notifications.
  *   cookie — full Cookie header value, e.g. "session=abc; foo=bar".
  *            Copy from browser via `document.cookie` while logged in.
  *   userId — numeric user id (the value sent as the `new-api-user`
