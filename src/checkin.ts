@@ -194,6 +194,34 @@ export async function checkinOne(account: Account, env: Env): Promise<CheckinRes
         containsAny(signMessage, ["\u7b7e\u5230\u6210\u529f", "\u7b7e\u5230\u5df2\u5b8c\u6210"]) ||
         /check.?in.+success|signed.+in/i.test(signMessage);
 
+      // Some New-API deployments disable the daily check-in feature server-side.
+      // Hitting /api/user/checkin then returns HTTP 200 with
+      // {"message":"签到功能未启用","success":false}. This is a site config, not a
+      // credential/code failure — treat it as a benign skip so the daily report
+      // doesn't cry wolf every morning. Auth (cookie + access token) is fine.
+      const featureDisabled =
+        /签到功能未启用|签到.{0,4}未开启|签到.{0,4}未启用|check.?in.{0,12}(not\s*enabled|disabled)/i.test(
+          signMessage,
+        );
+      if (featureDisabled) {
+        return finalize(
+          {
+            account: account.name,
+            ok: true,
+            status: `签到功能未启用（站点关闭了签到，无需也无法签到）— ${signMessage}`,
+            httpStatus: signRes.status,
+            bodyBytes: signRes.bodyBytes,
+            durationMs: Date.now() - startedAt,
+            attempts: attempt,
+            cookieRenewed,
+            accessTokenRenewed,
+          },
+          cookieHeader,
+          env,
+          activeAccount,
+        );
+      }
+
       if (!signAcceptedByBody && isAuthFailure(signRes.status, signParsed, signMessage)) {
         // If we authenticated with a Bearer token and it failed, the token may
         // be invalid/expired. Retry this attempt's flow with the token stripped,
