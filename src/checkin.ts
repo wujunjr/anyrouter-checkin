@@ -85,6 +85,7 @@ export async function checkinOne(account: Account, env: Env): Promise<CheckinRes
     accessToken: effectiveAccessToken,
   };
   let authRecoveryAttempted = false;
+  let tokenlessTried = false;
 
   // Per-account site. Accounts without baseUrl fall back to ANYROUTER_URL, so
   // existing anyrouter accounts behave exactly as before.
@@ -194,6 +195,21 @@ export async function checkinOne(account: Account, env: Env): Promise<CheckinRes
         /check.?in.+success|signed.+in/i.test(signMessage);
 
       if (!signAcceptedByBody && isAuthFailure(signRes.status, signParsed, signMessage)) {
+        // If we authenticated with a Bearer token and it failed, the token may
+        // be invalid/expired. Retry this attempt's flow with the token stripped,
+        // relying on the session cookie alone — a rotted "系统访问令牌" can 401 an
+        // otherwise-valid cookie (esp. for Native New-API SSO-only accounts that
+        // have no username/password to fall back on). This is safe: it only
+        // triggers on an auth failure and runs at most once per attempt.
+        if (activeAccount.accessToken && !tokenlessTried) {
+          tokenlessTried = true;
+          console.log(
+            `[${account.name}] sign_in auth failed WITH Bearer token (HTTP ${signRes.status}); ` +
+              `retrying without it (cookie-only)`,
+          );
+          activeAccount = { ...activeAccount, accessToken: undefined };
+          continue;
+        }
         if (!authRecoveryAttempted) {
           authRecoveryAttempted = true;
           const recovered = await recoverAuthentication(
@@ -506,9 +522,11 @@ async function recoverAuthentication(
     return {
       ok: false,
       status:
-        "authentication expired; this account has no username/password (SSO-only?) " +
-        "so it cannot auto-recover. Refresh cookie + accessToken in ACCOUNTS. " +
-        "If you have a system access token set, ensure it is still valid.",
+        "SSO-only account (no username/password) cannot auto-recover. " +
+        "Both the Bearer token AND the session cookie failed auth. " +
+        "Fix in ACCOUNTS: (a) ensure the 系统访问令牌 is a valid, unexpired token, " +
+        "or (b) ensure the session cookie is from a FRESH Linux.do SSO login to muyuan.do. " +
+        "Re-upload with `wrangler secret put ACCOUNTS` after editing.",
       cookieHeader,
       cookieRenewed: false,
     };
