@@ -173,6 +173,29 @@ export async function checkinOne(account: Account, env: Env): Promise<CheckinRes
         `[${account.name}] sign_in HTTP ${signRes.status} body=${truncate(signRes.body, 300)}`,
       );
 
+      // If the sign-in endpoint returns an HTML page instead of JSON, the
+      // target site is almost certainly dead/expired/parked (or has moved).
+      // Report this clearly instead of mis-parsing it as a normal failure.
+      if (isHtmlResponse(signRes.body) && signRes.status !== 200) {
+        return finalize(
+          {
+            account: account.name,
+            ok: false,
+            status: `目标站点 ${base} 返回网页（HTTP ${signRes.status}，疑似域名失效/停放页），无法签到 — 请更新站点地址`,
+            httpStatus: signRes.status,
+            bodyBytes: signRes.bodyBytes,
+            durationMs: Date.now() - startedAt,
+            attempts: attempt,
+            excerpt: truncate(signRes.body, MAX_EXCERPT_LEN),
+            cookieRenewed,
+            accessTokenRenewed,
+          },
+          cookieHeader,
+          env,
+          activeAccount,
+        );
+      }
+
       lastHttpStatus = signRes.status;
       lastBodyBytes = signRes.bodyBytes;
 
@@ -479,7 +502,7 @@ export async function checkinOne(account: Account, env: Env): Promise<CheckinRes
         activeAccount,
       );
     } catch (err) {
-      lastErr = err instanceof Error ? err.message : String(err);
+      lastErr = describeFetchError(err, base);
     }
   }
 
@@ -1150,6 +1173,30 @@ function safeJson(s: string): unknown {
   } catch {
     return undefined;
   }
+}
+
+/** A real New-API response is JSON. If the body looks like an HTML page
+ *  (parked/expired-domain page, CDN error, etc.), the target site is almost
+ *  certainly dead or has moved. */
+function isHtmlResponse(body: string): boolean {
+  const head = body.slice(0, 512).trimStart().toLowerCase();
+  return (
+    head.startsWith("<!doctype") ||
+    head.startsWith("<html") ||
+    head.includes("<title") ||
+    head.startsWith("<?xml")
+  );
+}
+
+/** Convert a thrown fetch/TLS error into a human-readable "site dead" reason. */
+function describeFetchError(err: unknown, base: string): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  const isTlsOrDns =
+    /tls|certificate|hostname|ssl|dns|enotfound|getaddrinfo|fetch failed|network/i.test(msg);
+  if (isTlsOrDns) {
+    return `目标站点 ${base} 无法访问（TLS/网络错误，域名很可能已失效或变更）— ${msg}`;
+  }
+  return `目标站点 ${base} 请求异常 — ${msg}`;
 }
 
 function pickString(o: unknown, keys: string[]): string | undefined {
