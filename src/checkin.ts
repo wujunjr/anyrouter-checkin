@@ -259,6 +259,7 @@ export async function checkinOne(account: Account, env: Env): Promise<CheckinRes
               `retrying without it (cookie-only)`,
           );
           activeAccount = { ...activeAccount, accessToken: undefined };
+          if (attempt >= MAX_ATTEMPTS) attempt = MAX_ATTEMPTS - 1;
           continue;
         }
         if (!authRecoveryAttempted) {
@@ -279,6 +280,7 @@ export async function checkinOne(account: Account, env: Env): Promise<CheckinRes
           }
           if (recovered.ok) {
             console.log(`[${account.name}] authentication recovered; retrying check-in`);
+            if (attempt >= MAX_ATTEMPTS) attempt = MAX_ATTEMPTS - 1;
             continue;
           }
           return finalize(
@@ -723,7 +725,10 @@ async function maybeGenerateAccessToken(
   baseUrl: string,
   tokenUrl: string,
 ): Promise<TokenRefreshOutcome> {
-  if (account.accessToken || account.autoAccessToken === false || account.baseUrl) {
+  if (account.autoAccessToken === false) {
+    return { cookieHeader, cookieRenewed: false };
+  }
+  if (account.accessToken && !(account.username && account.password)) {
     return { cookieHeader, cookieRenewed: false };
   }
   return generateAccessToken(account, cookieHeader, env, baseUrl, tokenUrl);

@@ -168,6 +168,13 @@ async function runWindow(
         );
         return;
       }
+      const anySuccessToday = await readAnyStoredSuccessToday(env, acct.name, day);
+      if (anySuccessToday?.ok) {
+        console.log(
+          `[${acct.name}] already checked in successfully today @${anySuccessToday.atLocal ?? "?"} — skip`,
+        );
+        return;
+      }
       if (nowMin < target) {
         console.log(
           `[${acct.name}] waiting — now ${fmtMinute(nowMin)} < target ${fmtMinute(target)}`,
@@ -488,6 +495,27 @@ async function readStoredResult(
   } catch {
     return null;
   }
+}
+
+async function readAnyStoredSuccessToday(
+  env: Env,
+  name: string,
+  day: string,
+): Promise<CheckinResult | null> {
+  for (const w of SCHEDULE_WINDOWS) {
+    const res = await readStoredResult(env, name, day, w.id);
+    if (res?.ok) return res;
+  }
+  const legacyRaw = await env.CHECKIN_KV.get(legacyKvResultKey(name, day));
+  if (legacyRaw) {
+    try {
+      const res = JSON.parse(legacyRaw) as CheckinResult;
+      if (res?.ok) return res;
+    } catch {
+      /* ignore */
+    }
+  }
+  return null;
 }
 
 async function getTodayStatus(env: Env): Promise<Record<string, unknown>> {
