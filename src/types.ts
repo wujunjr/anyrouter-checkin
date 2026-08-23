@@ -87,6 +87,10 @@ export interface Account {
   /** When credentials are present, generate/cache a system access token after login.
    *  Defaults to true. Set false if you do not want the Worker to rotate that token. */
   autoAccessToken?: boolean;
+  /** Set true to skip this account entirely (no check-in attempt; report shows SKIP).
+   *  Use for sites the Worker cannot reach — e.g. Cloudflare WAF blocks Worker egress
+   *  IPs with "Attention Required" (403). Flip back to false (or remove) to retry. */
+  skip?: boolean;
 }
 
 /**

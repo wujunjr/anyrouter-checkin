@@ -298,6 +298,36 @@ async function attemptAccount(
   resultBucket: string,
   prior: CheckinResult | null,
 ): Promise<CheckinResult> {
+  // Manually-skipped accounts (e.g. Cloudflare WAF blocks Worker egress) get a
+  // benign SKIP result instead of a daily FAIL — the report treats it as OK-ish
+  // and no check-in request is made.
+  if (account.skip) {
+    const result: CheckinResult = {
+      account: account.name,
+      ok: true,
+      skipped: true,
+      status: "已手动跳过（站点 Cloudflare WAF 拦截 Worker，无法自动签到，请浏览器手动签）",
+      httpStatus: 0,
+      bodyBytes: 0,
+      durationMs: 0,
+      attempts: 0,
+      atLocal: fmtMinute(nowMinuteBeijing()),
+      roundsToday: (prior?.roundsToday ?? 0) + 1,
+    };
+    try {
+      await env.CHECKIN_KV.put(
+        kvResultKey(account.name, day, resultBucket),
+        JSON.stringify(result),
+        { expirationTtl: KV_TTL_SECONDS },
+      );
+    } catch (err) {
+      console.error(
+        `KV put failed for ${account.name}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    return result;
+  }
+
   const result = await checkinOne(account, env);
   result.atLocal = fmtMinute(nowMinuteBeijing());
   result.roundsToday = (prior?.roundsToday ?? 0) + 1;
@@ -456,6 +486,7 @@ function parseAccounts(env: Env): Account[] {
       loginPath: typeof obj.loginPath === "string" ? obj.loginPath : undefined,
       autoAccessToken:
         typeof obj.autoAccessToken === "boolean" ? obj.autoAccessToken : undefined,
+      skip: obj.skip === true,
     });
   }
   return out;
