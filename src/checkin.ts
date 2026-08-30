@@ -5,10 +5,18 @@ const DEFAULT_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
+/** Matches the Chrome UA above; WAFs flag requests whose client hints are
+ *  missing or inconsistent with the UA. */
+const DEFAULT_SEC_CH_UA = '"Chromium";v="124", "Google Chrome";v="124", "Not-A/Brand";v="99"';
+
 const REQUEST_TIMEOUT_MS = 15_000;
 const MAX_ATTEMPTS = 5;
 const RETRY_BACKOFF_MS = [1_000, 2_500, 5_000, 8_000]; // delays before attempts 2..5
 const MAX_EXCERPT_LEN = 400;
+/** How many times one API/page call may re-solve a fresh WAF challenge and
+ *  retry before giving up. The WAF re-challenges intermittently even with a
+ *  valid cookie, and every challenge carries a new arg1. */
+const MAX_WAF_RESOLVES = 3;
 
 export const COOKIE_LIFETIME_DAYS = 30;
 export const COOKIE_WARN_DAYS = 3;
@@ -572,14 +580,14 @@ async function recoverAuthentication(
   tokenUrl: string,
 ): Promise<AuthRecoveryOutcome> {
   if (!account.username || !account.password) {
+    const site = new URL(baseUrl).host;
     return {
       ok: false,
       status:
-        "SSO-only account (no username/password) cannot auto-recover. " +
-        "Both the Bearer token AND the session cookie failed auth. " +
-        "Fix in ACCOUNTS: (a) ensure the 系统访问令牌 is a valid, unexpired token, " +
-        "or (b) ensure the session cookie is from a FRESH Linux.do SSO login to muyuan.do. " +
-        "Re-upload with `wrangler secret put ACCOUNTS` after editing.",
+        `登录已失效（HTTP 401，Bearer 访问令牌和 session cookie 均已过期），` +
+        `SSO 账号无法自动恢复。请在浏览器重新登录 ${site}，然后二选一更新 ACCOUNTS：` +
+        `(a) 复制新的系统访问令牌 accessToken，或 (b) 复制新的 session cookie。` +
+        `改好后执行 npx wrangler secret put ACCOUNTS 重新上传。`,
       cookieHeader,
       cookieRenewed: false,
     };
@@ -634,7 +642,7 @@ async function loginWithWaf(
   }
 
   if (isWafChallenge(first.body)) {
-    const solved = solveChallengeIntoCookie(first.body, first.headers, cookie, env);
+    const solved = solveChallengeIntoCookie(first.body, first.headers, cookie, env, "login");
     if (!solved.cookieHeader) {
       return {
         ok: false,
@@ -728,7 +736,11 @@ async function maybeGenerateAccessToken(
   if (account.autoAccessToken === false) {
     return { cookieHeader, cookieRenewed: false };
   }
-  if (account.accessToken && !(account.username && account.password)) {
+  // Only bootstrap a token when none is in effect. GET /api/user/token
+  // INVALIDATES the previous system access token, so rotating it after every
+  // successful check-in would break anything else using that token. A token
+  // that rots is handled by the auth-failure path (re-login + regenerate).
+  if (account.accessToken) {
     return { cookieHeader, cookieRenewed: false };
   }
   return generateAccessToken(account, cookieHeader, env, baseUrl, tokenUrl);
@@ -768,6 +780,7 @@ function solveChallengeIntoCookie(
   headers: Headers,
   cookieHeader: string,
   env: Env,
+  logContext = "",
 ): { cookieHeader?: string; error?: string } {
   const arg1 = extractArg1(body);
   if (!arg1) return { error: "WAF challenge detected but arg1 not extractable" };
@@ -783,6 +796,10 @@ function solveChallengeIntoCookie(
     cookie = mergeCookie(cookie, n, v);
   }
   cookie = mergeCookie(cookie, "acw_sc__v2", acwValue);
+  console.log(
+    `WAF challenge solved${logContext ? ` (${logContext})` : ""}: arg1=${arg1} ` +
+      `acw=${acwValue} extras=[${Object.keys(wafCookies).join(",")}]`,
+  );
   return { cookieHeader: cookie };
 }
 
@@ -826,65 +843,52 @@ async function wafWarmup(
   const first = await fetchPage(baseUrl, account, startingCookie);
   let cookieHeader = startingCookie;
 
-  if (isWafChallenge(first.body)) {
-    const arg1 = extractArg1(first.body);
-    if (!arg1) {
-      return {
-        cookieHeader,
-        fatal: "WAF challenge detected but arg1 not extractable",
-        httpStatus: first.status,
-        bodyBytes: first.bodyBytes,
-        excerpt: truncate(first.body, MAX_EXCERPT_LEN),
-      };
-    }
-    let acwValue: string;
-    try {
-      acwValue = solveAcwScV2(arg1, parseUnsbox(env.ACW_UNSBOX), env.ACW_XOR_HEX || undefined);
-    } catch (err) {
-      return {
-        cookieHeader,
-        fatal: `WAF solver failed: ${err instanceof Error ? err.message : String(err)}`,
-        httpStatus: first.status,
-        bodyBytes: first.bodyBytes,
-        excerpt: truncate(first.body, MAX_EXCERPT_LEN),
-      };
-    }
-
-    // Merge any cookies the WAF set on the challenge response (acw_tc,
-    // cdn_sec_tc, — plus our computed acw_sc__v2 into the header.
-    const wafCookies = setCookiesAsMap(first.headers);
-    for (const [n, v] of Object.entries(wafCookies)) {
-      cookieHeader = mergeCookie(cookieHeader, n, v);
-    }
-    cookieHeader = mergeCookie(cookieHeader, "acw_sc__v2", acwValue);
-
-    console.log(
-      `[${account.name}] WAF challenge solved: arg1=${arg1} acw=${acwValue} ` +
-        `extras=[${Object.keys(wafCookies).join(",")}]`,
-    );
-
-    // Verify by re-fetching the homepage; we don't NEED the result but
-    // confirming WAF passes prevents wasting a sign_in attempt that would
-    // also bounce.
-    const second = await fetchPage(baseUrl, account, cookieHeader, {
-      referer: baseUrl,
-    });
-    const renewed = mergeSetCookieIntoHeader(cookieHeader, second.headers);
-    if (renewed) cookieHeader = renewed;
-    if (isWafChallenge(second.body)) {
-      return {
-        cookieHeader,
-        fatal: "WAF challenge persisted after solving — magic tables may have changed",
-        httpStatus: second.status,
-        bodyBytes: second.bodyBytes,
-        excerpt: truncate(second.body, MAX_EXCERPT_LEN),
-      };
-    }
-    return { cookieHeader, httpStatus: second.status, bodyBytes: second.bodyBytes };
+  if (!isWafChallenge(first.body)) {
+    // First response wasn't a challenge — no warm-up needed.
+    return { cookieHeader, httpStatus: first.status, bodyBytes: first.bodyBytes };
   }
 
-  // First response wasn't a challenge — no warm-up needed.
-  return { cookieHeader, httpStatus: first.status, bodyBytes: first.bodyBytes };
+  if (!extractArg1(first.body)) {
+    return {
+      cookieHeader,
+      fatal: "WAF challenge detected but arg1 not extractable",
+      httpStatus: first.status,
+      bodyBytes: first.bodyBytes,
+      excerpt: truncate(first.body, MAX_EXCERPT_LEN),
+    };
+  }
+
+  // The WAF re-issues challenges intermittently even after a correct solve,
+  // so verify up to MAX_WAF_RESOLVES times. If a challenge STILL persists we
+  // do NOT fail here — the solved cookie may still pass later API calls
+  // (challenge issuance has a random component), and the API layer re-solves
+  // on its own too.
+  let response = first;
+  for (let solve = 1; solve <= MAX_WAF_RESOLVES; solve++) {
+    const solved = solveChallengeIntoCookie(response.body, response.headers, cookieHeader, env);
+    if (!solved.cookieHeader) {
+      return {
+        cookieHeader,
+        fatal: solved.error ?? "WAF challenge could not be solved during warm-up",
+        httpStatus: response.status,
+        bodyBytes: response.bodyBytes,
+        excerpt: truncate(response.body, MAX_EXCERPT_LEN),
+      };
+    }
+    cookieHeader = solved.cookieHeader;
+    response = await fetchPage(baseUrl, account, cookieHeader, { referer: baseUrl });
+    const renewed = mergeSetCookieIntoHeader(cookieHeader, response.headers);
+    if (renewed) cookieHeader = renewed;
+    if (!isWafChallenge(response.body)) {
+      return { cookieHeader, httpStatus: response.status, bodyBytes: response.bodyBytes };
+    }
+  }
+
+  console.warn(
+    `[${account.name}] WAF challenge persisted after ${MAX_WAF_RESOLVES} solves — ` +
+      `proceeding anyway; API layer will keep re-solving`,
+  );
+  return { cookieHeader, httpStatus: response.status, bodyBytes: response.bodyBytes };
 }
 
 // ---------------------------------------------------------------------------
@@ -913,6 +917,15 @@ async function fetchPage(
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     "Cache-Control": "no-cache",
     Pragma: "no-cache",
+    // Chrome client hints / fetch-metadata — real browsers always send these;
+    // their absence is a common WAF bot signal.
+    "sec-ch-ua": DEFAULT_SEC_CH_UA,
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+    "sec-fetch-dest": "document",
+    "sec-fetch-mode": "navigate",
+    "sec-fetch-site": extra?.referer ? "same-origin" : "none",
+    "upgrade-insecure-requests": "1",
     ...(extra?.referer ? { Referer: extra.referer } : {}),
   });
 }
@@ -934,6 +947,13 @@ async function apiCall(
     "new-api-user": account.userId,
     Referer: `${origin}/console`,
     Origin: origin,
+    // Chrome client hints / fetch-metadata for an XHR-style same-origin call.
+    "sec-ch-ua": DEFAULT_SEC_CH_UA,
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+    "sec-fetch-dest": "empty",
+    "sec-fetch-mode": "cors",
+    "sec-fetch-site": "same-origin",
   };
   // When a long-lived system access token is configured, authenticate with it
   // (Authorization: Bearer <token>) so we don't depend on the session cookie,
@@ -953,13 +973,11 @@ async function apiCall(
  * resulting acw_sc__v2 (and any new WAF cookies), then retry. Returns the
  * final response plus the (possibly mutated) cookie header.
  *
- * Returns either:
- *   - the first response if it wasn't a WAF challenge
- *   - the retried response if the first was a challenge and we re-solved
- *
- * If the retry ALSO returns a challenge, returns that — the caller decides
- * what to do (typically: bail out of the current attempt and let the outer
- * retry loop handle it).
+ * The WAF re-issues challenges intermittently even when a valid acw_sc__v2
+ * cookie is presented, and each challenge carries a FRESH arg1 — so a solved
+ * cookie can be stale one request later. We therefore re-solve up to
+ * MAX_WAF_RESOLVES times, each time extracting the newest arg1, before giving
+ * up and letting the caller (outer retry loop) handle it.
  */
 async function apiCallWithWaf(
   url: string,
@@ -972,48 +990,31 @@ async function apiCallWithWaf(
   let cookieRenewed = false;
   let cookie = cookieHeader;
 
-  const first = await apiCall(url, method, account, cookie, baseUrl);
-  const renewed1 = mergeSetCookieIntoHeader(cookie, first.headers);
+  let response = await apiCall(url, method, account, cookie, baseUrl);
+  const renewed1 = mergeSetCookieIntoHeader(cookie, response.headers);
   if (renewed1) {
     cookie = renewed1;
     cookieRenewed = true;
   }
 
-  if (!isWafChallenge(first.body)) {
-    return { response: first, cookieHeader: cookie, cookieRenewed };
+  for (let solve = 1; solve <= MAX_WAF_RESOLVES && isWafChallenge(response.body); solve++) {
+    const solved = solveChallengeIntoCookie(
+      response.body,
+      response.headers,
+      cookie,
+      env,
+      `${method} ${url}`,
+    );
+    if (!solved.cookieHeader) break;
+    cookie = solved.cookieHeader;
+    response = await apiCall(url, method, account, cookie, baseUrl);
+    const renewed = mergeSetCookieIntoHeader(cookie, response.headers);
+    if (renewed) {
+      cookie = renewed;
+      cookieRenewed = true;
+    }
   }
-
-  // Re-solve and merge fresh WAF cookies, then retry the API call once.
-  const arg1 = extractArg1(first.body);
-  if (!arg1) {
-    return { response: first, cookieHeader: cookie, cookieRenewed };
-  }
-  let acwValue: string;
-  try {
-    acwValue = solveAcwScV2(arg1, parseUnsbox(env.ACW_UNSBOX), env.ACW_XOR_HEX || undefined);
-  } catch {
-    return { response: first, cookieHeader: cookie, cookieRenewed };
-  }
-
-  // Carry over any WAF-set cookies from this response (acw_tc, cdn_sec_tc).
-  const wafCookies = setCookiesAsMap(first.headers);
-  for (const [n, v] of Object.entries(wafCookies)) {
-    cookie = mergeCookie(cookie, n, v);
-  }
-  cookie = mergeCookie(cookie, "acw_sc__v2", acwValue);
-
-  console.log(
-    `[${account.name}] inner WAF re-solve on ${url}: arg1=${arg1} acw=${acwValue} ` +
-      `extras=[${Object.keys(wafCookies).join(",")}]`,
-  );
-
-  const second = await apiCall(url, method, account, cookie, baseUrl);
-  const renewed2 = mergeSetCookieIntoHeader(cookie, second.headers);
-  if (renewed2) {
-    cookie = renewed2;
-    cookieRenewed = true;
-  }
-  return { response: second, cookieHeader: cookie, cookieRenewed };
+  return { response, cookieHeader: cookie, cookieRenewed };
 }
 
 async function rawFetch(

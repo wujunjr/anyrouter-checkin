@@ -7,25 +7,28 @@ import type { Account, CheckinResult, Env } from "./types";
  *
  *   scheduled() — fired by cron triggers in wrangler.toml.
  *
- *     The check-in time is RANDOMISED per account per day and per schedule
- *     window so that accounts (and the same account on consecutive days) do
- *     not hit anyrouter at an identical, fingerprintable instant. Each account
- *     is assigned a target minute inside the morning or night Beijing window,
- *     derived from a hash of (date + window + account name) so that:
+ *     The check-in time is RANDOMISED per account per day inside the single
+ *     morning Beijing window so that accounts (and the same account on
+ *     consecutive days) do not hit the site at an identical, fingerprintable
+ *     instant. Each account is assigned a target minute derived from a hash
+ *     of (date + window + account name) so that:
  *       - it differs from day to day,
- *       - the two accounts almost never collide — and an explicit dedup step
+ *       - the accounts almost never collide — and an explicit dedup step
  *         guarantees they never share the same minute,
  *       - every cron fire during the same window agrees on the same target.
  *
- *     Cron fires once per minute across each window. On each
- *     fire we attempt only accounts whose target minute has arrived and that
- *     have not yet succeeded in that window (state in KV). A failed attempt is
- *     retried on later minutes, capped at MAX_DAILY_ROUNDS rounds/window to avoid
- *     hammering the site when a cookie has expired. Window fires send NO
- *     notification (so we don't spam one message per minute).
+ *     Cron fires once per minute across the window. On each fire we attempt
+ *     only accounts whose target minute has arrived and that have not yet
+ *     succeeded that day (state in KV). A failed attempt is retried on later
+ *     minutes, capped at MAX_DAILY_ROUNDS rounds/window to avoid hammering
+ *     the site when a cookie has expired. Window fires send NO notification.
  *
- *     Final crons after each window read the stored results from KV and send
- *     one consolidated ServerChan summary for that window.
+ *     The last cron minute of the window (finalizeMin) sends one consolidated
+ *     ServerChan summary instead of checking in.
+ *
+ *     Night window removed 2026-08-30: the WAF fix made sign-in reliable, so
+ *     one attempt window per day is enough. Old result:night:* KV entries
+ *     expire via their 36h TTL.
  *
  *   fetch() — tiny HTTP surface:
  *       GET /          health probe ("ok")
@@ -34,15 +37,21 @@ import type { Account, CheckinResult, Env } from "./types";
  */
 
 // ---------------------------------------------------------------------------
-// Randomisation windows (Beijing time, expressed as minutes-of-day).
-// Keep these in sync with the cron entries in wrangler.toml.
+// Check-in window (Beijing time, expressed as minutes-of-day).
+// Keep in sync with the cron entries in wrangler.toml. The whole window must
+// fit inside one UTC hour so a single cron expression can cover it — Workers
+// Free allows only 5 cron triggers per ACCOUNT (shared across all workers).
 // ---------------------------------------------------------------------------
 interface ScheduleWindow {
   id: "morning" | "night";
   label: string;
   startMin: number;
   endMin: number;
-  finalizeCron: string;
+  /** Beijing minutes-of-day at which this window's consolidated summary is
+   *  sent. The finalize minute is ALWAYS the last minute covered by the
+   *  window's cron expression — fires that land on it notify instead of
+   *  checking in. */
+  finalizeMin: number;
   windowCrons: string[];
 }
 
@@ -50,24 +59,16 @@ const SCHEDULE_WINDOWS: ScheduleWindow[] = [
   {
     id: "morning",
     label: "morning",
-    startMin: 7 * 60 + 45,
-    endMin: 8 * 60 + 13,
-    finalizeCron: "23 0 * * *",
-    windowCrons: ["45-59 23 * * *", "0-13 0 * * *"],
-  },
-  {
-    id: "night",
-    label: "night",
-    startMin: 22 * 60 + 13,
-    endMin: 22 * 60 + 25,
-    finalizeCron: "26 14 * * *",
-    windowCrons: ["13-25 14 * * *"],
+    startMin: 8 * 60 + 0,
+    endMin: 8 * 60 + 22,
+    finalizeMin: 8 * 60 + 23,
+    windowCrons: ["0-23 0 * * *"],
   },
 ];
 
 /** Max failed attempt-rounds per account per schedule window. Each round is one
  *  checkinOne() call (which itself retries up to 5x internally with backoff).
- *  Keeps failure-path traffic in parity with the previous 3-cron design. */
+ *  Keeps failure-path traffic modest without extra cron expressions. */
 const MAX_DAILY_ROUNDS = 3;
 
 /** KV TTL — 36h covers timezone edges and ensures eventual cleanup. */
@@ -85,12 +86,15 @@ export default {
       return;
     }
     const fireTime = new Date(event.scheduledTime);
+    // Crons are shared between the check-in window and the summary minute of
+    // their window, so the mode is decided per-fire by the wall clock.
+    const isFinalize = nowMinuteBeijing(fireTime) === schedule.window.finalizeMin;
     console.log(
-      `Scheduled trigger: cron "${event.cron}" mode=${schedule.mode} ` +
+      `Scheduled trigger: cron "${event.cron}" mode=${isFinalize ? "finalize" : "window"} ` +
         `window=${schedule.window.id} at ${fireTime.toISOString()}`,
     );
     ctx.waitUntil(
-      schedule.mode === "finalize"
+      isFinalize
         ? finalizeAndNotify(env, schedule.window, fireTime)
         : runWindow(env, schedule.window, fireTime),
     );
@@ -351,15 +355,10 @@ async function attemptAccount(
 // Scheduling helpers
 // ---------------------------------------------------------------------------
 
-function scheduleForCron(
-  cron: string,
-): { mode: "window" | "finalize"; window: ScheduleWindow } | null {
+function scheduleForCron(cron: string): { window: ScheduleWindow } | null {
   for (const schedule of SCHEDULE_WINDOWS) {
-    if (schedule.finalizeCron === cron) {
-      return { mode: "finalize", window: schedule };
-    }
     if (schedule.windowCrons.includes(cron)) {
-      return { mode: "window", window: schedule };
+      return { window: schedule };
     }
   }
   return null;
@@ -492,8 +491,8 @@ function parseAccounts(env: Env): Account[] {
   return out;
 }
 
-/** YYYY-MM-DD in Asia/Shanghai (UTC+8). Stable for both configured windows
- *  because neither window crosses a Beijing midnight. */
+/** YYYY-MM-DD in Asia/Shanghai (UTC+8). Stable because the check-in window
+ *  does not cross a Beijing midnight. */
 function todayKey(instant: Date = new Date()): string {
   const shifted = new Date(instant.getTime() + 8 * 60 * 60 * 1000);
   const y = shifted.getUTCFullYear();
@@ -569,7 +568,7 @@ async function getTodayStatus(env: Env): Promise<Record<string, unknown>> {
     }
     windows[schedule.id] = {
       window: `${fmtMinute(schedule.startMin)}-${fmtMinute(schedule.endMin)}`,
-      finalizeTime: fmtMinute(schedule.endMin + 1),
+      finalizeTime: fmtMinute(schedule.finalizeMin),
       accounts: out,
     };
   }
