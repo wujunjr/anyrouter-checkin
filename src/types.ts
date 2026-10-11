@@ -119,7 +119,9 @@ export interface CheckinResult {
   accessTokenRenewed?: boolean;
   /** Days until the current cookie expires (decoded from session payload). */
   cookieDaysLeft?: number;
-  /** True if cookieDaysLeft <= COOKIE_WARN_DAYS — surface in notifications. */
+  /** True when the cookie expires within COOKIE_WARN_DAYS AND the Worker cannot
+   *  auto-recover the account (no username/password), i.e. a human must act.
+   *  Surfaced as the leading line of the notification. */
   cookieExpiringSoon?: boolean;
   /** User-friendly description of post-check-in balance, e.g. "$25.00". */
   balance?: string;

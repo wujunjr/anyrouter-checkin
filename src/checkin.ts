@@ -555,7 +555,15 @@ async function finalize(
   }
   const { daysLeft, expiringSoon } = analyzeCookieAge(finalCookie);
   result.cookieDaysLeft = daysLeft;
-  result.cookieExpiringSoon = account.accessToken ? false : expiringSoon;
+  // A session-cookie expiry is self-healing ONLY when the Worker can log in
+  // again with username/password. A long-lived system access token does NOT
+  // help here: on this fork POST /api/user/sign_in authenticates by session
+  // cookie only (presenting just a Bearer token gets 401 {}). So an SSO-only
+  // account that happens to carry a token would never get the advance warning
+  // and would just go dark on day 31. Suppress the warning only for accounts
+  // that can actually auto-recover.
+  const canAutoRecover = !!(account.username && account.password);
+  result.cookieExpiringSoon = canAutoRecover ? false : expiringSoon;
   return result;
 }
 
