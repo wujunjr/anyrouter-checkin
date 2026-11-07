@@ -139,7 +139,7 @@ export async function checkinOne(account: Account, env: Env): Promise<CheckinRes
       }
 
       // -- Step 2: sign-in / check-in. POST by default; native New-API
-      //    check-in routes (e.g. muyuan.do's /api/user/checkin) may instead be
+      //    check-in routes (e.g. /api/user/checkin on some sites) may instead be
       //    GET. Try the configured/default verb; if the route rejects it
       //    (404/405) transparently retry with the other verb, so we don't need
       //    to know up-front which one the site expects. Pin it via signInMethod

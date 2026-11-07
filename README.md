@@ -11,7 +11,6 @@ Cloudflare Workers 定时给 Anyrouter / New-API 站点签到，并发送通知�
 
 2. 更新 Cloudflare Worker 的 `ACCOUNTS` secret：
 
-   - `muyuan` 不用改，它现在的 `accessToken` 工作正常。
    - 两个 Anyrouter 账号建议补上 `username` / `password`，以后 session 或 token 失效时 Worker 会自动登录并缓存新的系统访问令牌。
    - 已经过期的账号也可以直接填一个新的 `accessToken`。
 
@@ -38,15 +37,6 @@ Cloudflare Workers 定时给 Anyrouter / New-API 站点签到，并发送通知�
     "cookie": "session=...",
     "username": "your-anyrouter-login",
     "password": "your-anyrouter-password"
-  },
-  {
-    "name": "muyuan",
-    "baseUrl": "https://muyuan.do/",
-    "signInPath": "/api/user/checkin",
-    "selfPath": "/api/user/self",
-    "cookie": "session=...",
-    "accessToken": "...",
-    "userId": "17513"
   }
 ]
 ```
@@ -154,4 +144,3 @@ Worker 会按这个顺序认证：
 
 - `linuxdo` 当前 session 已过期，需要补 `username/password` 或一个新的 `accessToken` 才能恢复。
 - `wujunjr` 还能签到，补 `username/password` 后会更稳。
-- `muyuan` 不要动，保持现有 `accessToken`。

@@ -61,7 +61,7 @@ export interface Account {
   cookie: string;
   userId: string;
   userAgent?: string;
-  /** Base URL of the New-API/One-API site, e.g. "https://muyuan.do/".
+  /** Base URL of the New-API/One-API site, e.g. a self-hosted instance.
    *  Defaults to ANYROUTER_URL when omitted (back-compat for anyrouter accounts). */
   baseUrl?: string;
   /** Override the sign-in API path (default "/api/user/sign_in"). */
