@@ -48,6 +48,16 @@ function renewedAccessTokenKey(name: string): string {
  * Retries on network errors, 5xx, 429. On 4xx other than 429 we stop.
  */
 export async function checkinOne(account: Account, env: Env): Promise<CheckinResult> {
+  // --- JWT-auth mode (anyrouter since ~2026-12) -----------------------------
+  // The site dropped session-cookie auth: POST /api/user/sign_in now 404s and
+  // every API requires Authorization: Bearer <JWT>. A short-lived JWT is
+  // minted by POST /api/user/auth/refresh using the `new_api_refresh` cookie.
+  // Accounts carrying `refreshToken` take this path; everything else keeps the
+  // legacy cookie/new-api-user flow below (back-compat for other New-API sites).
+  if (account.refreshToken) {
+    return checkinOneJwt(account, env);
+  }
+
   const startedAt = Date.now();
 
   const renewed = await env.CHECKIN_KV.get(renewedCookieKey(account.name));
@@ -533,6 +543,200 @@ export async function checkinOne(account: Account, env: Env): Promise<CheckinRes
     env,
     activeAccount,
   );
+}
+
+// ---------------------------------------------------------------------------
+// JWT-auth check-in (anyrouter >= v1.0.0-rc.52, ~2026-12)
+//
+// Flow (all verified against the live site via CDP on 2026-12-06):
+//   1. POST /api/user/auth/refresh with `Cookie: new_api_refresh=<token>`
+//      -> { data: { access_token: "<JWT>", access_expires_at } }
+//      The JWT is short-lived (~15 min) but the refresh token lasts ~30 days.
+//   2. POST /api/user/checkin with `Authorization: Bearer <JWT>`
+//      -> the actual check-in (replaces the removed /api/user/sign_in).
+//   3. GET  /api/user/self   with the same Bearer JWT -> balance / identity.
+//
+// WAF challenges (acw_sc__v2) still apply to the first request; we reuse the
+// same solver via apiCallWithWaf, but hand it a manual cookie header containing
+// only new_api_refresh (the site no longer has a `session` cookie).
+// ---------------------------------------------------------------------------
+async function checkinOneJwt(account: Account, env: Env): Promise<CheckinResult> {
+  const startedAt = Date.now();
+  const base = account.baseUrl ?? env.ANYROUTER_URL;
+  const refreshPath = "/api/user/auth/refresh";
+  const checkinPath = account.signInPath ?? "/api/user/checkin";
+  const selfPath = account.selfPath ?? "/api/user/self";
+  const refreshUrl = new URL(refreshPath, base).toString();
+  const checkinUrl = new URL(checkinPath, base).toString();
+  const selfUrl = new URL(selfPath, base).toString();
+
+  // WAF cookies from KV (if any) plus the refresh token. The refresh token is
+  // the only credential that matters; WAF cookies just avoid a challenge.
+  const cachedCookie = await env.CHECKIN_KV.get(renewedCookieKey(account.name));
+  let cookieHeader = mergeCookie(
+    cachedCookie ?? "",
+    "new_api_refresh",
+    account.refreshToken!,
+  );
+
+  let jwt = "";
+  let lastErr = "";
+  let lastStatus = 0;
+  let lastBytes = 0;
+  let lastExcerpt: string | undefined;
+
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    if (attempt > 1) await sleep(RETRY_BACKOFF_MS[attempt - 2] ?? 5_000);
+    try {
+      // -- Step 1: warm the WAF (GET page, solve acw_sc__v2 if challenged) --
+      const warm = await wafWarmup(account, cookieHeader, env, base);
+      cookieHeader = warm.cookieHeader;
+      if (warm.fatal) {
+        lastErr = warm.fatal;
+        lastStatus = warm.httpStatus;
+        lastBytes = warm.bodyBytes;
+        lastExcerpt = warm.excerpt;
+        continue;
+      }
+
+      // -- Step 2: refresh token -> JWT --
+      const refreshed = await apiCallWithWaf(
+        refreshUrl,
+        "POST",
+        account,
+        cookieHeader,
+        env,
+        base,
+      );
+      cookieHeader = refreshed.cookieHeader;
+      const refreshRes = refreshed.response;
+      if (refreshRes.status >= 500 || refreshRes.status === 429) {
+        lastStatus = refreshRes.status;
+        lastBytes = refreshRes.bodyBytes;
+        lastErr = `auth/refresh HTTP ${refreshRes.status}`;
+        lastExcerpt = truncate(refreshRes.body, MAX_EXCERPT_LEN);
+        continue;
+      }
+      const refreshParsed = safeJson(refreshRes.body);
+      const minted =
+        pickString(refreshParsed, ["access_token"]) ??
+        (pickNestedString(refreshParsed, ["data", "access_token"]) ?? "");
+      if (refreshRes.status !== 200 || !minted) {
+        lastStatus = refreshRes.status;
+        lastBytes = refreshRes.bodyBytes;
+        // A WAF challenge page can arrive with HTTP 200. Don't misreport it as
+        // a dead refresh token — say so explicitly (the outer retry loop keeps
+        // re-solving, and this message also tells the user what actually happened).
+        if (isWafChallenge(refreshRes.body)) {
+          lastErr = `auth/refresh 遇到 WAF 挑战页（非登录态问题，解算未收敛）`;
+          lastExcerpt = truncate(refreshRes.body, MAX_EXCERPT_LEN);
+          continue;
+        }
+        const msg =
+          pickString(refreshParsed, ["message", "msg"]) ??
+          `auth/refresh HTTP ${refreshRes.status}`;
+        lastErr = `Refresh token 失效或鉴权失败: ${msg}`;
+        lastExcerpt = truncate(refreshRes.body, MAX_EXCERPT_LEN);
+        // 401/403 = refresh token dead -> no point retrying with the same value.
+        if (refreshRes.status === 401 || refreshRes.status === 403) break;
+        continue;
+      }
+      jwt = minted;
+
+      // -- Step 3: POST /api/user/checkin with Bearer JWT --
+      const bearerAccount: Account = { ...account, accessToken: jwt };
+      const checkOut = await apiCallWithWaf(
+        checkinUrl,
+        "POST",
+        bearerAccount,
+        cookieHeader,
+        env,
+        base,
+      );
+      cookieHeader = checkOut.cookieHeader;
+      const checkRes = checkOut.response;
+      const checkParsed = safeJson(checkRes.body);
+      const checkMsg = pickString(checkParsed, ["message", "msg"]) ?? "";
+      const alreadyToday =
+        containsAny(checkMsg, ["今日已签到", "已签到", "重复签到", "already", "already signed"]) ||
+        /\balready\b/i.test(checkMsg);
+
+      if (checkRes.status >= 500 || checkRes.status === 429) {
+        lastStatus = checkRes.status;
+        lastBytes = checkRes.bodyBytes;
+        lastErr = `checkin HTTP ${checkRes.status}`;
+        lastExcerpt = truncate(checkRes.body, MAX_EXCERPT_LEN);
+        continue;
+      }
+      if (checkRes.status !== 200) {
+        lastStatus = checkRes.status;
+        lastBytes = checkRes.bodyBytes;
+        lastErr = `checkin HTTP ${checkRes.status}: ${checkMsg || "unknown"}`;
+        lastExcerpt = truncate(checkRes.body, MAX_EXCERPT_LEN);
+        if (checkRes.status === 401 || checkRes.status === 403) break;
+        continue;
+      }
+
+      // -- Step 4: GET /api/user/self for balance + identity check --
+      const selfOut = await apiCallWithWaf(
+        selfUrl,
+        "GET",
+        bearerAccount,
+        cookieHeader,
+        env,
+        base,
+      );
+      cookieHeader = selfOut.cookieHeader;
+      const selfRes = selfOut.response;
+      const selfParsed = safeJson(selfRes.body);
+      const selfData = (selfParsed as { data?: Record<string, unknown> })?.data;
+      const selfId = selfData?.id;
+      const quota = pickNumber(selfData, ["quota"]);
+      const balance = quota !== undefined ? formatQuota(quota) : undefined;
+
+      // Persist any refreshed WAF cookies for reuse (session cookie no longer
+      // exists, but acw_* help avoid repeated challenges).
+      if (cookieHeader !== (cachedCookie ?? "")) {
+        await env.CHECKIN_KV.put(renewedCookieKey(account.name), cookieHeader, {
+          expirationTtl: 60 * 60 * 24 * 60,
+        });
+      }
+
+      const statusMsg = alreadyToday
+        ? `Already checked in today — ${checkMsg || "OK"}`
+        : `Checked in successfully — ${checkMsg || "OK"}`;
+
+      return {
+        account: account.name,
+        ok: true,
+        status: statusMsg,
+        httpStatus: checkRes.status,
+        bodyBytes: checkRes.bodyBytes + selfRes.bodyBytes + refreshRes.bodyBytes,
+        durationMs: Date.now() - startedAt,
+        attempts: attempt,
+        balance,
+        reward: alreadyToday ? undefined : checkMsg || undefined,
+        // Identity mismatch is worth surfacing even on success (wrong account).
+        excerpt:
+          selfId !== undefined && String(selfId) !== String(account.userId)
+            ? `WARN: self id=${selfId} != configured userId=${account.userId}`
+            : undefined,
+      };
+    } catch (err) {
+      lastErr = describeFetchError(err, base);
+    }
+  }
+
+  return {
+    account: account.name,
+    ok: false,
+    status: lastErr || "Unknown failure (JWT mode)",
+    httpStatus: lastStatus,
+    bodyBytes: lastBytes,
+    durationMs: Date.now() - startedAt,
+    attempts: MAX_ATTEMPTS,
+    excerpt: lastExcerpt,
+  };
 }
 
 /**
@@ -1236,6 +1440,11 @@ function pickBool(o: unknown, keys: string[]): boolean | undefined {
 function pickNestedBool(o: unknown, path: string[]): boolean | undefined {
   const v = pickPath(o, path);
   return typeof v === "boolean" ? v : undefined;
+}
+
+function pickNestedString(o: unknown, path: string[]): string | undefined {
+  const v = pickPath(o, path);
+  return typeof v === "string" ? v : undefined;
 }
 
 function pickNestedNumber(o: unknown, path: string[]): number | undefined {

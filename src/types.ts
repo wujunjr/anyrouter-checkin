@@ -78,6 +78,15 @@ export interface Account {
    *  fast (e.g. 1-2 days). Generate it in the site's
    *  个人设置 → 安全设置 → 系统访问令牌. */
   accessToken?: string;
+  /** Refresh token for the site's JWT-auth mode (anyrouter since ~2026-12).
+   *  This is the value of the `new_api_refresh` cookie (UUID.signature format,
+   *  path=/api/user/auth). When present, the Worker first POSTs
+   *  /api/user/auth/refresh with `Cookie: new_api_refresh=<value>` to obtain a
+   *  short-lived JWT, then authenticates every API call with
+   *  `Authorization: Bearer <JWT>`. Check-in moves to POST /api/user/checkin.
+   *  Get it from browser DevTools → Application → Cookies → anyrouter.top →
+   *  new_api_refresh (NOT the WAF cookies acw_tc / cdn_sec_tc). */
+  refreshToken?: string;
   /** Login username/email for automatic session recovery. */
   username?: string;
   /** Login password for automatic session recovery. Store only in ACCOUNTS secret. */
