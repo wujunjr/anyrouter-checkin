@@ -480,6 +480,7 @@ function parseAccounts(env: Env): Account[] {
           ? obj.signInMethod
           : undefined,
       accessToken: typeof obj.accessToken === "string" ? obj.accessToken : undefined,
+      refreshToken: typeof obj.refreshToken === "string" ? obj.refreshToken : undefined,
       username: typeof obj.username === "string" ? obj.username : undefined,
       password: typeof obj.password === "string" ? obj.password : undefined,
       loginPath: typeof obj.loginPath === "string" ? obj.loginPath : undefined,
