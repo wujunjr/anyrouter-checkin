@@ -21,6 +21,10 @@ const MAX_WAF_RESOLVES = 3;
 export const COOKIE_LIFETIME_DAYS = 30;
 export const COOKIE_WARN_DAYS = 3;
 
+/** anyrouter's token-auth check-in route. Also the marker that separates token
+ *  mode from the legacy `/api/user/sign_in` cookie flow. */
+const DEFAULT_CHECKIN_PATH = "/api/user/checkin";
+
 function renewedCookieKey(name: string): string {
   return `cookie:${name}`;
 }
@@ -34,28 +38,38 @@ function renewedAccessTokenKey(name: string): string {
 // ---------------------------------------------------------------------------
 
 /**
- * Full check-in flow for one account:
+ * Full check-in flow for one account — two modes.
  *
- *   1. Load any KV-renewed cookie (rolling expiry) and use that, falling
- *      back to the bootstrap cookie from ACCOUNTS.
- *   2. Warm up the WAF: GET ANYROUTER_URL. If it returns the Aliyun JS
- *      challenge, solve it, merge `acw_sc__v2` + `acw_tc` + `cdn_sec_tc`
- *      into the cookie header.
- *   3. POST /api/user/sign_in with the `new-api-user` header — this is
- *      the actual check-in.
+ * TOKEN MODE (anyrouter.top since 2026-12-06, where the site replaced its
+ * session-cookie auth with Bearer tokens):
+ *   1. Warm the WAF (GET the page, solve acw_sc__v2 if challenged).
+ *   2. Acquire an access token: system `accessToken`, else log in with
+ *      username/password, else exchange a refresh-token cookie for a JWT.
+ *   3. POST /api/user/checkin with `Authorization: Bearer <token>`.
+ *   4. GET /api/user/self for the balance + identity check.
+ *
+ * LEGACY COOKIE MODE (older New-API deployments, and only for accounts that
+ * pin `signInPath` to something other than /api/user/checkin):
+ *   1. Load any KV-renewed cookie (rolling expiry), falling back to the
+ *      bootstrap cookie from ACCOUNTS.
+ *   2. Warm up the WAF as above.
+ *   3. POST /api/user/sign_in with the `new-api-user` header — the check-in.
  *   4. GET /api/user/self to verify success and extract the balance.
  *
- * Retries on network errors, 5xx, 429. On 4xx other than 429 we stop.
+ * Retries on network errors, 5xx, 429. On 401/403 we stop: unless the
+ * credentials themselves change, another attempt cannot succeed.
  */
 export async function checkinOne(account: Account, env: Env): Promise<CheckinResult> {
-  // --- JWT-auth mode (anyrouter since ~2026-12) -----------------------------
-  // The site dropped session-cookie auth: POST /api/user/sign_in now 404s and
-  // every API requires Authorization: Bearer <JWT>. A short-lived JWT is
-  // minted by POST /api/user/auth/refresh using the `new_api_refresh` cookie.
-  // Accounts carrying `refreshToken` take this path; everything else keeps the
-  // legacy cookie/new-api-user flow below (back-compat for other New-API sites).
-  if (account.refreshToken) {
-    return checkinOneJwt(account, env);
+  // --- mode dispatch -------------------------------------------------------
+  // An account opts OUT of token mode only by pinning signInPath to a
+  // non-anyrouter route. Everything else (i.e. every anyrouter account) uses
+  // whatever credential it has: accessToken, username/password, refreshToken.
+  const pinnedLegacy =
+    account.signInPath !== undefined && account.signInPath !== DEFAULT_CHECKIN_PATH;
+  const hasTokenCredentials = !!(account.accessToken || account.refreshToken ||
+    (account.username && account.password));
+  if (!pinnedLegacy && hasTokenCredentials) {
+    return checkinOneToken(account, env);
   }
 
   const startedAt = Date.now();
@@ -560,26 +574,48 @@ export async function checkinOne(account: Account, env: Env): Promise<CheckinRes
 // same solver via apiCallWithWaf, but hand it a manual cookie header containing
 // only new_api_refresh (the site no longer has a `session` cookie).
 // ---------------------------------------------------------------------------
-async function checkinOneJwt(account: Account, env: Env): Promise<CheckinResult> {
+/**
+ * Token-auth flow (anyrouter since ~2026-12-06).
+ *
+ * The site dropped the old session-cookie check-in: `POST /api/user/sign_in`
+ * now 404s, `/api/user/checkin` is the check-in route, and every API wants
+ * `Authorization: Bearer <token>`. Credentials are acquired in this order:
+ *
+ *   1. `accessToken` — the account's long-lived system token, used as-is.
+ *      Cheapest and needs no round-trip (linuxdo).
+ *   2. `username` + `password` — log in on every run to mint a fresh JWT.
+ *      Self-renewing, so it never expires between runs (wujunjr).
+ *   3. `refreshToken` — exchange the `new_api_refresh` cookie for a JWT.
+ *      Kept as a fallback, but these tokens die as soon as anyone logs in
+ *      again (the server rotates the session and clears the old cookie),
+ *      so they are no longer a primary credential.
+ */
+async function checkinOneToken(account: Account, env: Env): Promise<CheckinResult> {
   const startedAt = Date.now();
   const base = account.baseUrl ?? env.ANYROUTER_URL;
   const refreshPath = "/api/user/auth/refresh";
-  const checkinPath = account.signInPath ?? "/api/user/checkin";
+  const loginPath = account.loginPath ?? "/api/user/login";
+  const checkinPath = account.signInPath ?? DEFAULT_CHECKIN_PATH;
   const selfPath = account.selfPath ?? "/api/user/self";
   const refreshUrl = new URL(refreshPath, base).toString();
+  const loginUrl = new URL(loginPath, base).toString();
   const checkinUrl = new URL(checkinPath, base).toString();
   const selfUrl = new URL(selfPath, base).toString();
 
-  // WAF cookies from KV (if any) plus the refresh token. The refresh token is
-  // the only credential that matters; WAF cookies just avoid a challenge.
+  // WAF cookies come from KV (they only save a challenge round-trip). Session
+  // credentials are deliberately per-run: a `new_api_refresh` minted by a login
+  // is bound to that session and is cleared by the server at the next login, so
+  // persisting it only creates stale state.
   const cachedCookie = await env.CHECKIN_KV.get(renewedCookieKey(account.name));
-  let cookieHeader = mergeCookie(
-    cachedCookie ?? "",
-    "new_api_refresh",
-    account.refreshToken!,
-  );
+  let cookieHeader = cachedCookie ?? "";
+  if (account.refreshToken) {
+    cookieHeader = mergeCookie(cookieHeader, "new_api_refresh", account.refreshToken);
+  }
 
   let jwt = "";
+  let credSource = "";
+  let authBytes = 0;
+  let attempts = 0;
   let lastErr = "";
   let lastStatus = 0;
   let lastBytes = 0;
@@ -587,6 +623,7 @@ async function checkinOneJwt(account: Account, env: Env): Promise<CheckinResult>
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     if (attempt > 1) await sleep(RETRY_BACKOFF_MS[attempt - 2] ?? 5_000);
+    attempts = attempt;
     try {
       // -- Step 1: warm the WAF (GET page, solve acw_sc__v2 if challenged) --
       const warm = await wafWarmup(account, cookieHeader, env, base);
@@ -599,49 +636,116 @@ async function checkinOneJwt(account: Account, env: Env): Promise<CheckinResult>
         continue;
       }
 
-      // -- Step 2: refresh token -> JWT --
-      const refreshed = await apiCallWithWaf(
-        refreshUrl,
-        "POST",
-        account,
-        cookieHeader,
-        env,
-        base,
-      );
-      cookieHeader = refreshed.cookieHeader;
-      const refreshRes = refreshed.response;
-      if (refreshRes.status >= 500 || refreshRes.status === 429) {
-        lastStatus = refreshRes.status;
-        lastBytes = refreshRes.bodyBytes;
-        lastErr = `auth/refresh HTTP ${refreshRes.status}`;
-        lastExcerpt = truncate(refreshRes.body, MAX_EXCERPT_LEN);
-        continue;
+      // -- Step 2: acquire an access token (order documented above) --
+      jwt = "";
+      credSource = "";
+      authBytes = 0;
+
+      // 2a. Long-lived system access token — no extra round-trip.
+      if (account.accessToken) {
+        jwt = account.accessToken;
+        credSource = "systemToken";
       }
-      const refreshParsed = safeJson(refreshRes.body);
-      const minted =
-        pickString(refreshParsed, ["access_token"]) ??
-        (pickNestedString(refreshParsed, ["data", "access_token"]) ?? "");
-      if (refreshRes.status !== 200 || !minted) {
-        lastStatus = refreshRes.status;
-        lastBytes = refreshRes.bodyBytes;
-        // A WAF challenge page can arrive with HTTP 200. Don't misreport it as
-        // a dead refresh token — say so explicitly (the outer retry loop keeps
-        // re-solving, and this message also tells the user what actually happened).
-        if (isWafChallenge(refreshRes.body)) {
-          lastErr = `auth/refresh 遇到 WAF 挑战页（非登录态问题，解算未收敛）`;
+
+      // 2b. Password login mints a fresh JWT on every run, so nothing expires
+      //     between runs and no manual rotation is ever needed.
+      if (!jwt && account.username && account.password) {
+        const loginOut = await apiCallWithWaf(
+          loginUrl,
+          "POST",
+          account,
+          cookieHeader,
+          env,
+          base,
+          { body: JSON.stringify({ username: account.username, password: account.password }) },
+        );
+        cookieHeader = loginOut.cookieHeader;
+        const loginRes = loginOut.response;
+        authBytes = loginRes.bodyBytes;
+        if (loginRes.status >= 500 || loginRes.status === 429) {
+          lastStatus = loginRes.status;
+          lastBytes = loginRes.bodyBytes;
+          lastErr = `login HTTP ${loginRes.status}`;
+          lastExcerpt = truncate(loginRes.body, MAX_EXCERPT_LEN);
+          continue;
+        }
+        const loginParsed = safeJson(loginRes.body);
+        const mintedLogin =
+          pickString(loginParsed, ["access_token"]) ??
+          (pickNestedString(loginParsed, ["data", "access_token"]) ?? "");
+        if (loginRes.status !== 200 || !mintedLogin) {
+          lastStatus = loginRes.status;
+          lastBytes = loginRes.bodyBytes;
+          if (isWafChallenge(loginRes.body)) {
+            lastErr = `login 遇到 WAF 挑战页（非登录态问题，解算未收敛）`;
+            lastExcerpt = truncate(loginRes.body, MAX_EXCERPT_LEN);
+            continue;
+          }
+          const msg =
+            pickString(loginParsed, ["message", "msg"]) ?? `login HTTP ${loginRes.status}`;
+          lastErr = `密码登录失败: ${msg}`;
+          lastExcerpt = truncate(loginRes.body, MAX_EXCERPT_LEN);
+          // 401/403 = wrong credentials / blocked account; retrying cannot help.
+          if (loginRes.status === 401 || loginRes.status === 403) break;
+          continue;
+        }
+        jwt = mintedLogin;
+        credSource = "passwordLogin";
+      }
+
+      // 2c. Last resort: exchange a refresh-token cookie for a JWT.
+      if (!jwt && account.refreshToken) {
+        const refreshed = await apiCallWithWaf(
+          refreshUrl,
+          "POST",
+          account,
+          cookieHeader,
+          env,
+          base,
+        );
+        cookieHeader = refreshed.cookieHeader;
+        const refreshRes = refreshed.response;
+        authBytes = refreshRes.bodyBytes;
+        if (refreshRes.status >= 500 || refreshRes.status === 429) {
+          lastStatus = refreshRes.status;
+          lastBytes = refreshRes.bodyBytes;
+          lastErr = `auth/refresh HTTP ${refreshRes.status}`;
           lastExcerpt = truncate(refreshRes.body, MAX_EXCERPT_LEN);
           continue;
         }
-        const msg =
-          pickString(refreshParsed, ["message", "msg"]) ??
-          `auth/refresh HTTP ${refreshRes.status}`;
-        lastErr = `Refresh token 失效或鉴权失败: ${msg}`;
-        lastExcerpt = truncate(refreshRes.body, MAX_EXCERPT_LEN);
-        // 401/403 = refresh token dead -> no point retrying with the same value.
-        if (refreshRes.status === 401 || refreshRes.status === 403) break;
-        continue;
+        const refreshParsed = safeJson(refreshRes.body);
+        const minted =
+          pickString(refreshParsed, ["access_token"]) ??
+          (pickNestedString(refreshParsed, ["data", "access_token"]) ?? "");
+        if (refreshRes.status !== 200 || !minted) {
+          lastStatus = refreshRes.status;
+          lastBytes = refreshRes.bodyBytes;
+          // A WAF challenge page can arrive with HTTP 200. Don't misreport it as
+          // a dead refresh token — say so explicitly (the outer retry loop keeps
+          // re-solving, and this message also tells the user what actually happened).
+          if (isWafChallenge(refreshRes.body)) {
+            lastErr = `auth/refresh 遇到 WAF 挑战页（非登录态问题，解算未收敛）`;
+            lastExcerpt = truncate(refreshRes.body, MAX_EXCERPT_LEN);
+            continue;
+          }
+          const msg =
+            pickString(refreshParsed, ["message", "msg"]) ??
+            `auth/refresh HTTP ${refreshRes.status}`;
+          lastErr = `Refresh token 失效或鉴权失败: ${msg}`;
+          lastExcerpt = truncate(refreshRes.body, MAX_EXCERPT_LEN);
+          // 401/403 = refresh token dead -> no point retrying with the same value.
+          if (refreshRes.status === 401 || refreshRes.status === 403) break;
+          continue;
+        }
+        jwt = minted;
+        credSource = "refreshToken";
       }
-      jwt = minted;
+
+      if (!jwt) {
+        lastErr =
+          "没有可用凭据：请为账号配置 accessToken（系统访问令牌）或 username/password";
+        break;
+      }
 
       // -- Step 3: POST /api/user/checkin with Bearer JWT --
       const bearerAccount: Account = { ...account, accessToken: jwt };
@@ -668,7 +772,7 @@ async function checkinOneJwt(account: Account, env: Env): Promise<CheckinResult>
         lastExcerpt = truncate(checkRes.body, MAX_EXCERPT_LEN);
         continue;
       }
-      if (checkRes.status !== 200) {
+      if (checkRes.status !== 200 && !alreadyToday) {
         lastStatus = checkRes.status;
         lastBytes = checkRes.bodyBytes;
         lastErr = `checkin HTTP ${checkRes.status}: ${checkMsg || "unknown"}`;
@@ -703,15 +807,15 @@ async function checkinOneJwt(account: Account, env: Env): Promise<CheckinResult>
       }
 
       const statusMsg = alreadyToday
-        ? `Already checked in today — ${checkMsg || "OK"}`
-        : `Checked in successfully — ${checkMsg || "OK"}`;
+        ? `Already checked in today — ${checkMsg || "OK"} (cred: ${credSource})`
+        : `Checked in successfully — ${checkMsg || "OK"} (cred: ${credSource})`;
 
       return {
         account: account.name,
         ok: true,
         status: statusMsg,
         httpStatus: checkRes.status,
-        bodyBytes: checkRes.bodyBytes + selfRes.bodyBytes + refreshRes.bodyBytes,
+        bodyBytes: checkRes.bodyBytes + selfRes.bodyBytes + authBytes,
         durationMs: Date.now() - startedAt,
         attempts: attempt,
         balance,
@@ -730,11 +834,11 @@ async function checkinOneJwt(account: Account, env: Env): Promise<CheckinResult>
   return {
     account: account.name,
     ok: false,
-    status: lastErr || "Unknown failure (JWT mode)",
+    status: lastErr || "Unknown failure (token mode)",
     httpStatus: lastStatus,
     bodyBytes: lastBytes,
     durationMs: Date.now() - startedAt,
-    attempts: MAX_ATTEMPTS,
+    attempts,
     excerpt: lastExcerpt,
   };
 }
@@ -1148,6 +1252,7 @@ async function apiCall(
   account: Account,
   cookieHeader: string,
   baseUrl: string,
+  options?: { body?: string },
 ): Promise<ResponseFetch> {
   const origin = new URL(baseUrl).origin;
   const headers: Record<string, string> = {
@@ -1175,9 +1280,14 @@ async function apiCall(
     headers["Authorization"] = `Bearer ${account.accessToken}`;
   }
   if (method === "POST") {
-    headers["Content-Length"] = "0";
+    if (options?.body !== undefined) {
+      // JSON body (password login). Let the runtime compute Content-Length.
+      headers["Content-Type"] = "application/json";
+    } else {
+      headers["Content-Length"] = "0";
+    }
   }
-  return rawFetch(url, method, headers);
+  return rawFetch(url, method, headers, options?.body);
 }
 
 /**
@@ -1198,11 +1308,12 @@ async function apiCallWithWaf(
   cookieHeader: string,
   env: Env,
   baseUrl: string,
+  options?: { body?: string },
 ): Promise<{ response: ResponseFetch; cookieHeader: string; cookieRenewed: boolean }> {
   let cookieRenewed = false;
   let cookie = cookieHeader;
 
-  let response = await apiCall(url, method, account, cookie, baseUrl);
+  let response = await apiCall(url, method, account, cookie, baseUrl, options);
   const renewed1 = mergeSetCookieIntoHeader(cookie, response.headers);
   if (renewed1) {
     cookie = renewed1;
@@ -1219,7 +1330,7 @@ async function apiCallWithWaf(
     );
     if (!solved.cookieHeader) break;
     cookie = solved.cookieHeader;
-    response = await apiCall(url, method, account, cookie, baseUrl);
+    response = await apiCall(url, method, account, cookie, baseUrl, options);
     const renewed = mergeSetCookieIntoHeader(cookie, response.headers);
     if (renewed) {
       cookie = renewed;

@@ -80,10 +80,13 @@ export interface Account {
   accessToken?: string;
   /** Refresh token for the site's JWT-auth mode (anyrouter since ~2026-12).
    *  This is the value of the `new_api_refresh` cookie (UUID.signature format,
-   *  path=/api/user/auth). When present, the Worker first POSTs
-   *  /api/user/auth/refresh with `Cookie: new_api_refresh=<value>` to obtain a
-   *  short-lived JWT, then authenticates every API call with
-   *  `Authorization: Bearer <JWT>`. Check-in moves to POST /api/user/checkin.
+   *  path=/api/user/auth); the Worker POSTs /api/user/auth/refresh with
+   *  `Cookie: new_api_refresh=<value>` to obtain a short-lived JWT.
+   *
+   *  FALLBACK ONLY. The server rotates this session on every login and clears
+   *  the old cookie (HTTP 401 + `new_api_refresh=; Max-Age=0`), so the value
+   *  goes stale the moment anyone logs in — including the Worker itself when it
+   *  uses username/password. Prefer `accessToken`, then `username`/`password`.
    *  Get it from browser DevTools → Application → Cookies → anyrouter.top →
    *  new_api_refresh (NOT the WAF cookies acw_tc / cdn_sec_tc). */
   refreshToken?: string;

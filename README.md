@@ -9,10 +9,11 @@ Cloudflare Workers 定时给 Anyrouter / New-API 站点签到，并发送通知�
    - `CLOUDFLARE_API_TOKEN`
    - `CLOUDFLARE_ACCOUNT_ID`
 
-2. 更新 Cloudflare Worker 的 `ACCOUNTS` secret：
+2. 更新 Cloudflare Worker 的 `ACCOUNTS` secret。**anyrouter.top 从 2026-12 起不再用 session cookie 签到**（`/api/user/sign_in` 已 404，签到改为 `POST /api/user/checkin`，全部接口要 `Authorization: Bearer <token>`）。现在每个账号按下面任意一种方式配置即可：
 
-   - 两个 Anyrouter 账号建议补上 `username` / `password`，以后 session 或 token 失效时 Worker 会自动登录并缓存新的系统访问令牌。
-   - 已经过期的账号也可以直接填一个新的 `accessToken`。
+   - `username` / `password`（能用密码登录的账号）：Worker 每次运行都会重新登录换取新令牌，**永久有效，不需要定期手工续期**。
+   - `accessToken`（第三方登录、没有密码的账号）：个人设置里的「系统访问令牌」，长期有效，直接当 Bearer 用。
+   - `refreshToken`：仅作兜底。这类令牌会在任何人下次登录时被服务端作废，不适合长期依赖。
 
 3. 通知只使用 Server酱 (`NOTIFY_WEBHOOK_URL`)，详见下文「通知配置」。
 
@@ -27,19 +28,18 @@ Cloudflare Workers 定时给 Anyrouter / New-API 站点签到，并发送通知�
   {
     "name": "wujunjr",
     "userId": "171765",
-    "cookie": "session=...",
-    "username": "your-anyrouter-login",
-    "password": "your-anyrouter-password"
+    "username": "your-login-email",
+    "password": "your-password"
   },
   {
     "name": "linuxdo",
     "userId": "172222",
-    "cookie": "session=...",
-    "username": "your-anyrouter-login",
-    "password": "your-anyrouter-password"
+    "accessToken": "系统访问令牌（32 位，站点「个人设置」里生成）"
   }
 ]
 ```
+
+`cookie` 是旧版 session 流程的字段，anyrouter.top 已经不用了；只有给别的老站点跑时才需要（并且要把 `signInPath` 指回那个站点的签到路由，Worker 才会走旧流程）。
 
 更新线上 secret：
 
@@ -129,18 +129,20 @@ curl "https://anyrouter-checkin.wujunjr.workers.dev/status?key=<MANUAL_TRIGGER_K
 curl "https://anyrouter-checkin.wujunjr.workers.dev/trigger?key=<MANUAL_TRIGGER_KEY>"
 ```
 
-## 自动恢复机制
+## 认证顺序
 
-Worker 会按这个顺序认证：
+每个账号按这个顺序拿令牌，拿到就用：
 
-1. 优先使用 KV 缓存的 `access-token:<account>`
-2. 其次使用 `ACCOUNTS` 里的 `accessToken`
-3. 再使用 session cookie
-4. 如果账号配置了 `username` / `password`，认证失败时自动调用 `/api/user/login`，然后生成并缓存新的 `/api/user/token`
+1. `accessToken`（系统访问令牌）—— 不需要额外请求，最省事。
+2. `username` / `password` —— 每次运行调用 `POST /api/user/login` 换一个 15 分钟有效的 JWT。**每次都是新的，所以永远不会「过期」**，也不需要手工续期。
+3. `refreshToken` —— 用 `new_api_refresh` cookie 换 JWT。任何人下次登录都会让服务端作废这类令牌（返回 401 并主动清空 cookie），所以只当兜底。
 
-所以 Anyrouter 账号补好登录信息后，就不需要每 30 天手动换 session。
+拿到令牌后统一走 `POST /api/user/checkin`（Bearer）→ `GET /api/user/self` 取余额。日报里的 `cred:` 会显示本次用的是哪条腿，便于判断哪里出了问题。
 
-## 当前注意点
+旧的 session cookie 流程仍然保留：只有当账号显式把 `signInPath` 指到别的路由（不是 `/api/user/checkin`）时才会走它，给其它老版 New-API 站点用。
 
-- `linuxdo` 当前 session 已过期，需要补 `username/password` 或一个新的 `accessToken` 才能恢复。
-- `wujunjr` 还能签到，补 `username/password` 后会更稳。
+## 当前账号状态
+
+- `wujunjr`：靠 `username` / `password` 每次登录换 JWT，全自动。
+- `linuxdo`：第三方登录、没有密码，靠 `accessToken`（系统访问令牌），长期有效。
+- 这两个账号都不再需要定期手工更新任何凭据。

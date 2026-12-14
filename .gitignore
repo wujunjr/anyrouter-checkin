@@ -25,6 +25,9 @@ accounts.json
 challenge.html
 *.har
 
+# 本地工作区（记忆、临时脚本、CDP profile），不属于代码
+.workbuddy/
+
 # Wrangler 只认 wrangler.toml。`wrangler deploy <多余参数>` 会被 wrangler 当成
 # "新项目"并交互式写出 wrangler.jsonc —— 它优先级高于 wrangler.toml，
 # 会遮蔽真配置（含 name/main/cron/KV），本机 deploy 与 CI 都会坏。永不提交。
