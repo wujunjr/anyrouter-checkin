@@ -1,5 +1,19 @@
 #!/usr/bin/env node
 /**
+ * ⚠️ 已废弃（2026-12-14）——不要再用这个脚本。
+ *
+ * 站点在 2026-12-06 前后把认证整体换成了 Bearer 令牌：不再下发 `session` cookie，
+ * `POST /api/user/sign_in` 已 404，签到改为 `POST /api/user/checkin`。
+ * 下方「只认 session cookie、不认 accessToken」的前提**已经不成立**：
+ * 现在反过来——系统访问令牌（accessToken）和密码登录都能直接签到。
+ *
+ * 换凭据的新做法：在 accounts.json 里给账号配 `accessToken`（系统访问令牌），
+ * 或配 `username` / `password`（Worker 每次运行自动登录换新 JWT），
+ * 然后 `cat accounts.json | npx wrangler secret put ACCOUNTS`。整个过程不需要浏览器。
+ *
+ * 文件保留只为留档：下面是旧 session 时代的实现。
+ *
+ * ---------------------------------------------------------------------------
  * refresh-session.mjs — 刷新 anyrouter 账号的 session cookie
  *
  * 为什么需要它：
